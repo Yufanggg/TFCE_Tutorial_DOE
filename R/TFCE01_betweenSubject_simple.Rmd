@@ -191,7 +191,8 @@ cat("Step 5: Storing results...\n")
 Results <- list(
   tObs         = t_Obs,
   TFCE_Obs     = TFCE_Obs,
-  TFCE_Null    = TFCE_perm[1,],
+  TFCE_Null_max    = TFCE_perm[1,],
+  TFCE_Null_min    = TFCE_perm[2,],
   maxTFCEcrit  = maxTFCEcrit,
   P_Values     = P_Values,
   Mask         = Mask,
