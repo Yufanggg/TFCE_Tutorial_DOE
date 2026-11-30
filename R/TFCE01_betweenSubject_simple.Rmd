@@ -197,7 +197,7 @@ Results <- list(
   P_Values     = P_Values,
   Mask         = Mask,
   alpha        = alpha,
-  n_perm        = n_perm,
+  n_perm       = n_perm,
   model        = "Amplitude ~ GroupCode",
   test         = "Group effect",
   permutation  = "Unrestricted permutation"
