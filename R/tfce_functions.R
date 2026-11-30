@@ -98,47 +98,34 @@ tfce_transform <- function(map, graph, E, H, ndh) {
 
 
 TFCE_adjusted_p <- function(observed_map, perm_max, perm_min) {
-  
-  
-  ## Include observed extrema in the reference distributions
-  perm_max <- c(perm_max, max(observed_map, na.rm = TRUE))
-  perm_min <- c(perm_min, min(observed_map, na.rm = TRUE))
-  
-  B <- length(perm_max)
-  
-  stopifnot(length(perm_min) == B)
-  
-  ## Positive-tail adjusted p-values
-  p_pos <- matrix(apply(observed_map, c(1, 2), function(x) mean(perm_max >= x)),
-    nrow = nrow(observed_map),
-    ncol = ncol(observed_map),
-    dimnames = dimnames(observed_map)
+  P_Values <- matrix(
+    NA_real_,
+    nrow = nrow(TFCE_Obs),
+    ncol = ncol(TFCE_Obs),
+    dimnames = dimnames(TFCE_Obs)
   )
   
-  
-  ## Negative-tail adjusted p-values
-  p_neg <- matrix(apply(observed_map, c(1, 2), function(x) mean(perm_min <= x)),
-                  nrow = nrow(observed_map),
-                  ncol = ncol(observed_map),
-                  dimnames = dimnames(observed_map)
-  )
-  
-  ## Two-sided adjustment
-  
-  p_adj <- matrix(NA, nrow = nrow(p_pos), ncol = ncol(p_pos))
-  
-  for (row in 1:nrow(p_pos)){
-    for (col in 1:ncol(p_pos)){
-      p_adj[row, col] = min(1, 2*min(p_pos[row, col], p_neg[row, col]))
+  for (ch in seq_len(nrow(TFCE_Obs))) {
+    for (t in seq_len(ncol(TFCE_Obs))) {
+      P_Values_r <-
+        (sum(TFCE_perm[1, ] >= TFCE_Obs[ch, t], na.rm = TRUE) + 1) /
+        (n_perm + 1)
+      
+      P_Values_l <-
+        (sum(TFCE_perm[2, ] <= TFCE_Obs[ch, t], na.rm = TRUE) + 1) /
+        (n_perm + 1)
+      
+      P_Values[ch, t] <- min(1, 2 * (min(P_Values_l, P_Values_r)))
     }
   }
   
-  
   ## Restore electrode-time dimensions
-  matrix(
-    p_adj,
+  P_Values <- matrix(
+    P_Values,
     nrow = nrow(observed_map),
     ncol = ncol(observed_map),
     dimnames = dimnames(observed_map)
   )
+  
+  return(P_Values)
 }

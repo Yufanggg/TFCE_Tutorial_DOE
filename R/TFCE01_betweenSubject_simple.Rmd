@@ -99,7 +99,7 @@ cat("Observed TFCE map completed.\n")
 
 set.seed(123)
 
-n_perm <- 5
+n_perm <- 100
 
 subject_info <- designTable %>% select(Subject, CondCode) %>% distinct()
 
@@ -171,25 +171,12 @@ cat("Step 4: Computing TFCE-corrected significance...\n")
 
 alpha <- 0.05
 
-maxTFCE <- sort(c(TFCE_permMax, max(abs(TFCE_Obs), na.rm = TRUE)))
+maxTFCE <- sort(c(TFCE_perm[1,], max(abs(TFCE_Obs), na.rm = TRUE)))
 maxTFCEcrit <- maxTFCE[round(n_perm * (1 - alpha))]
 
-Mask <- abs(TFCE_Obs) >= maxTFCEcrit
+Mask <- TFCE_Obs >= maxTFCEcrit
 
-P_Values <- matrix(
-  NA_real_,
-  nrow = nrow(TFCE_Obs),
-  ncol = ncol(TFCE_Obs),
-  dimnames = dimnames(TFCE_Obs)
-)
-
-for (ch in seq_len(nChan)) {
-  for (t in seq_len(nTime)) {
-    P_Values[ch, t] <-
-      (sum(TFCE_permMax >= abs(TFCE_Obs[ch, t]), na.rm = TRUE) + 1) /
-      (n_perm + 1)
-  }
-}
+P_Values <- TFCE_adjusted_p(observed_map = TFCE_Obs, perm_max = TFCE_perm[1, ], perm_min = TFCE_perm[2, ])
 
 cat("TFCE-corrected significance completed.\n")
 cat(sprintf("Critical TFCE value = %.4f\n", maxTFCEcrit))
@@ -204,7 +191,7 @@ cat("Step 5: Storing results...\n")
 Results <- list(
   tObs         = t_Obs,
   TFCE_Obs     = TFCE_Obs,
-  TFCE_Null    = TFCE_permMax,
+  TFCE_Null    = TFCE_perm[1,],
   maxTFCEcrit  = maxTFCEcrit,
   P_Values     = P_Values,
   Mask         = Mask,
