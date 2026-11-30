@@ -30,6 +30,20 @@ library(future.apply)
 library(progressr)
 library(fields)
 
+if (!require("eegUtils", quietly = TRUE)) {
+  if (!require("remotes", quietly = TRUE)) {
+    install.packages(
+      "remotes",
+      repos = "https://cloud.r-project.org",
+      type = "source"
+    )
+  }
+
+  remotes::install_github("craddm/eegUtils", upgrade = "never")
+  library(eegUtils)
+}
+
+
 source("../R/tfce_functions.R")
 source("../R/compute_map.R")
 
@@ -99,7 +113,7 @@ cat("Observed TFCE map completed.\n")
 
 set.seed(123)
 
-n_perm <- 100
+n_perm <- 999
 
 subject_info <- designTable %>% select(Subject, CondCode) %>% distinct()
 
