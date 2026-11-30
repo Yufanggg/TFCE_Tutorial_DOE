@@ -47,10 +47,25 @@ library(lmerTest)
 library(future)
 library(progressr)
 library(future.apply)
-source("../R/TFCE_transform.R")
-source("../R/TFCE_adjusted_p.R")
 
-cat("\nStarting fully crossed subject-item TFCE analysis...\n")
+if (!require("eegUtils", quietly = TRUE)) {
+  if (!require("remotes", quietly = TRUE)) {
+    install.packages(
+      "remotes",
+      repos = "https://cloud.r-project.org",
+      type = "source"
+    )
+  }
+
+  remotes::install_github("craddm/eegUtils", upgrade = "never")
+  library(eegUtils)
+}
+
+
+source("../R/tfce_functions.R")
+source("../R/compute_map.R")
+
+cat("\nStarting TFCE simple between-subject analysis...\n")
 
 ## ==========================================================
 ## -1. Load EEG long-format data
@@ -233,35 +248,7 @@ cat("Marginalization stage completed.\n")
 ##   MarginalAmplitude ~ ConditionCode
 ## ==========================================================
 
-compute_tmap <- function(data) {
-  res <- data %>%
-    group_by(Channel, Time) %>%
-    group_modify( ~ {
-      fit <- lm(MarginalAmplitude ~ NumbersofStorks + Frequency + LengthofDistrctor +
-                  ClassifierCongruency + JSD, data = .x)
-      
-      cf <- coef(summary(fit))
-      
-      tibble(t_Cond = cf["JSDL", "t value"])
-    }) %>%
-    ungroup()
-  
-  t_values <- res %>%
-    mutate(
-      Channel = factor(Channel, levels = channels),
-      Time = factor(Time, levels = times)
-    ) %>%
-    arrange(Channel, Time) %>%
-    pull(t_Cond)
-  
-  matrix(
-    t_values,
-    nrow = nChan,
-    ncol = nTime,
-    byrow = TRUE,
-    dimnames = list(channels, times)
-  )
-}
+
 
 ## ==========================================================
 ## Step 1: Observed t-map
@@ -269,7 +256,8 @@ compute_tmap <- function(data) {
 
 cat("Step 1: Computing observed t-map...\n")
 
-t_Obs <- compute_tmap(marginal_dat)
+t_Obs <- compute_map(marginal_dat, MarginalAmplitude ~ NumbersofStorks + Frequency + LengthofDistrctor +
+                  ClassifierCongruency + JSD, "JSD1", metric = "t")
 
 cat("Observed t-map completed.\n")
 
@@ -324,7 +312,14 @@ with_progress({
   ## ----------------------------------------------------------
   ## 3.1 Compute permutation t-map
   ## ----------------------------------------------------------
-  t_perm <- compute_tmap(perm_marginal_dat)
+  t_perm <- compute_map(
+    perm_marginal_dat,
+    MarginalAmplitude ~ NumbersofStorks + Frequency + LengthofDistrctor +
+      ClassifierCongruency + JSD,
+    "JSD1",
+    metric = "t"
+  )
+
   
   TFCE_perm <- tfce_transform(t_perm, E = 0.5, H = 2, dh = 0.1)
   
