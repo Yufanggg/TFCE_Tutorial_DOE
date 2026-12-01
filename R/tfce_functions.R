@@ -108,11 +108,11 @@ TFCE_adjusted_p <- function(observed_map, perm_max, perm_min) {
   for (ch in seq_len(nrow(TFCE_Obs))) {
     for (t in seq_len(ncol(TFCE_Obs))) {
       P_Values_r <-
-        (sum(TFCE_perm[1, ] >= TFCE_Obs[ch, t], na.rm = TRUE) + 1) /
+        (sum(perm_max >= TFCE_Obs[ch, t], na.rm = TRUE) + 1) /
         (n_perm + 1)
       
       P_Values_l <-
-        (sum(TFCE_perm[2, ] <= TFCE_Obs[ch, t], na.rm = TRUE) + 1) /
+        (sum(perm_min <= TFCE_Obs[ch, t], na.rm = TRUE) + 1) /
         (n_perm + 1)
       
       P_Values[ch, t] <- min(1, 2 * (min(P_Values_l, P_Values_r)))
