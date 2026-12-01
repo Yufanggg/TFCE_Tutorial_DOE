@@ -325,7 +325,7 @@ with_progress({
   
   TFCE_perm <- TFCE_transform(t_perm, graph, E = 1/2, H = 1, ndh = 500L)
 
-  tfce_window <- TFCE_perm[, 52:168, drop = FALSE]
+  tfce_window <- TFCE_perm[, 52:168, drop = TRUE]
   perm_extrema <- c(
     perm_max = max(tfce_window, na.rm = TRUE),
     perm_min = min(tfce_window, na.rm = TRUE)
