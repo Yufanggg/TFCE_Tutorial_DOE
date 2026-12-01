@@ -257,7 +257,7 @@ cat("Marginalization stage completed.\n")
 cat("Step 1: Computing observed t-map...\n")
 
 t_Obs <- compute_map(marginal_dat, MarginalAmplitude ~ NumbersofStorks + Frequency + LengthofDistrctor +
-                  ClassifierCongruency + JSD, "JSD1", metric = "t")
+                  ClassifierCongruency + JSD, "JSDL", metric = "t")
 
 cat("Observed t-map completed.\n")
 
@@ -267,7 +267,9 @@ cat("Observed t-map completed.\n")
 
 cat("Step 2: Computing observed TFCE map...\n")
 
-TFCE_Obs <- tfce_transform(t_Obs, E = 0.5, H = 2, dh = 0.1)
+graph = get_graph(channels, t_Obs)
+
+TFCE_Obs <- TFCE_transform(t_Obs, graph, E = 1/2, H = 1, ndh = 500L)
 
 cat("Observed TFCE map completed.\n")
 
@@ -316,13 +318,13 @@ with_progress({
     perm_marginal_dat,
     MarginalAmplitude ~ NumbersofStorks + Frequency + LengthofDistrctor +
       ClassifierCongruency + JSD,
-    "JSD1",
+    "JSDL",
     metric = "t"
   )
 
   
-  TFCE_perm <- tfce_transform(t_perm, E = 0.5, H = 2, dh = 0.1)
-  
+  TFCE_perm <- TFCE_transform(t_perm, graph, E = 1/2, H = 1, ndh = 500L)
+
   tfce_window <- TFCE_perm[, 52:168, drop = FALSE]
   perm_extrema <- c(
     perm_max = max(tfce_window, na.rm = TRUE),
@@ -349,8 +351,8 @@ alpha <- 0.05
 
 TFCE_p_adj <- TFCE_adjusted_p(
   observed_map = TFCE_Obs,
-  perm_max = TFCE_extrema["perm_max", ],
-  perm_min = TFCE_extrema["perm_min", ]
+  perm_max = TFCE_extrema[1, ],
+  perm_min = TFCE_extrema[2, ]
 )
 
 stopifnot(identical(dimnames(TFCE_p_adj), dimnames(TFCE_Obs)))

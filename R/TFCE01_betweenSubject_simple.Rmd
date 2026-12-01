@@ -256,4 +256,10 @@ plot_eeg_map(Results$TFCE_Obs,
              times,
              nChan,
              channels)
+
+plot_eeg_map(Results$P_Values <= 0.05,
+             "TFCE-corrected Significant Effects",
+             times,
+             nChan,
+             channels)
 ```
