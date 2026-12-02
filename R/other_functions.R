@@ -1,0 +1,214 @@
+compute_map <- function(
+    data, formula, term,
+    channel_col = "Channel", time_col = "Time",
+    channels = NULL, times = NULL, metric = c("t", "p")
+) {
+  stopifnot(
+    inherits(formula, "formula"),
+    is.character(term),
+    length(term) == 1L,
+    !is.na(term),
+    all(c(channel_col, time_col) %in% names(data)),
+    channel_col != time_col,!anyNA(data[c(channel_col, time_col)])
+  )
+  
+  metric <- match.arg(metric)
+  stat_col <- switch(metric, t = "t value", p = "Pr(>|t|)")
+  
+  if (is.null(channels)) channels <- sort(unique(data[[channel_col]]))
+  if (is.null(times)) times <- sort(unique(data[[time_col]]))
+  
+  stopifnot(
+    length(channels) > 0L, !anyNA(channels), !anyDuplicated(channels),
+    length(times) > 0L, !anyNA(times), !anyDuplicated(times)
+  )
+  
+  # Fit one model per channel¨Ctime pair.
+  grouped <- dplyr::group_by(data, .data[[channel_col]], .data[[time_col]])
+  
+  results <- dplyr::group_modify(grouped, function(group_data, key) {
+    fit <- stats::lm(formula, data = group_data)
+    coefficients <- coef(summary(fit))
+    
+    #print(coefficients)
+    
+    stat_value <- if (term %in% rownames(coefficients)) {
+      unname(coefficients[term, stat_col])
+    } else {
+      NA_real_
+    }
+    
+    data.frame(stat_value = stat_value)
+  })
+  
+  # Place each statistic in its corresponding matrix cell.
+  map <- matrix(
+    NA_real_,
+    nrow = length(channels),
+    ncol = length(times),
+    dimnames = list(as.character(channels), as.character(times))
+  )
+  
+  row_idx <- match(results[[channel_col]], channels)
+  col_idx <- match(results[[time_col]], times)
+  keep <- !is.na(row_idx) & !is.na(col_idx)
+  
+  map[cbind(row_idx[keep], col_idx[keep])] <- results$stat_value[keep]
+  
+  return(map)
+}
+
+
+generate_perm_idx <- function(data, block_cols) {
+  
+  data %>%
+    dplyr::ungroup() %>%
+    dplyr::mutate(row_idx = dplyr::row_number()) %>%
+    dplyr::group_by(dplyr::across(dplyr::all_of(block_cols))) %>%
+    dplyr::mutate(
+      perm_idx = row_idx[sample.int(dplyr::n())]
+    ) %>%
+    dplyr::ungroup() %>%
+    dplyr::pull(perm_idx)
+}
+
+
+freedman_lanePro <- function(data,
+                             formula_full,
+                             formula_null,
+                             term,
+                             perm_idx,
+                             channel_col = "Channel",
+                             time_col = "Time",
+                             unit_col = "TrialID",
+                             channels = NULL,
+                             times = NULL,
+                             metric = c("t", "p")) {
+  
+  stopifnot(
+    inherits(formula_full, "formula"),
+    inherits(formula_null, "formula"),
+    is.character(term),
+    length(term) == 1L,
+    !is.na(term),
+    all(c(channel_col, time_col, unit_col) %in% names(data)),
+    channel_col != time_col,
+    !anyNA(data[c(channel_col, time_col, unit_col)]),
+    length(perm_idx) > 0L,
+    !anyNA(perm_idx),
+    all(sort(perm_idx) == seq_along(perm_idx))
+  )
+  
+  metric <- match.arg(metric)
+  
+  stat_col <- switch(
+    metric,
+    t = "t value",
+    p = "Pr(>|t|)"
+  )
+  
+  if (is.null(channels))
+    channels <- sort(unique(data[[channel_col]]))
+  
+  if (is.null(times))
+    times <- sort(unique(data[[time_col]]))
+  
+  stopifnot(
+    length(channels) > 0L,
+    !anyNA(channels),
+    !anyDuplicated(channels),
+    length(times) > 0L,
+    !anyNA(times),
+    !anyDuplicated(times)
+  )
+  
+  # Identify the response variable.
+  response_var <- all.vars(formula_full)[1]
+  
+  stopifnot(
+    identical(formula_full[[2]], formula_null[[2]]),
+    is.symbol(formula_full[[2]])
+  )
+  
+  # Group data by channel and time.
+  grouped <- dplyr::group_by(
+    data,
+    .data[[channel_col]],
+    .data[[time_col]]
+  )
+  
+  results <- dplyr::group_modify(
+    grouped,
+    function(group_data, key) {
+      
+      # Ensure consistent observation ordering.
+      group_data <- dplyr::arrange(
+        group_data,
+        .data[[unit_col]]
+      )
+      
+      stopifnot(
+        nrow(group_data) == length(perm_idx),
+        all(group_data[[unit_col]] == seq_along(perm_idx))
+      )
+      
+      # Fit the reduced model.
+      fit_null <- stats::lm(
+        formula_null,
+        data = group_data,
+        na.action = na.fail
+      )
+      
+      # Extract fitted values and residuals.
+      Y_hat_null <- fitted(fit_null)
+      residuals_null <- residuals(fit_null)
+      
+      # Construct the Freedman-Lane pseudo-response.
+      perm_Y <- Y_hat_null + residuals_null[perm_idx]
+      
+      # Replace the original response.
+      group_data[[response_var]] <- perm_Y
+      
+      # Fit the full model.
+      fit_full <- stats::lm(
+        formula_full,
+        data = group_data,
+        na.action = na.fail
+      )
+      
+      coefficients <- coef(summary(fit_full))
+      
+      # Extract the statistic of interest.
+      stat_value <- if (term %in% rownames(coefficients)) {
+        unname(coefficients[term, stat_col])
+      } else {
+        NA_real_
+      }
+      
+      data.frame(stat_value = stat_value)
+    }
+  )
+  
+  # Place each statistic in its corresponding matrix cell.
+  map <- matrix(
+    NA_real_,
+    nrow = length(channels),
+    ncol = length(times),
+    dimnames = list(
+      as.character(channels),
+      as.character(times)
+    )
+  )
+  
+  row_idx <- match(results[[channel_col]], channels)
+  col_idx <- match(results[[time_col]], times)
+  
+  keep <- !is.na(row_idx) & !is.na(col_idx)
+  
+  map[cbind(row_idx[keep], col_idx[keep])] <-
+    results$stat_value[keep]
+  
+  return(map)
+}
+
+  
