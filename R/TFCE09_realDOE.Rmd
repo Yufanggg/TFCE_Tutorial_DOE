@@ -10,32 +10,23 @@ output: html_document
 ## TFCE fully crossed subject-item analysis in R
 ##
 ## Input:
-##   ../data/08_designTable.csv
-##   ../data/08_EEGdata_long.csv
-##
-## Model used for marginalization:
-##   Amplitude ~ ConditionCode +
-##     (1 | Subject) +
-##     (1 | Item)
+##   ../Data/09_designTable.csv
+##   ../Data/09_EEGdata_long.csv
 ##
 ## Marginalization:
-##   Subject- and item-specific random effects are removed.
-##
-## Local model after marginalization:
-##   MarginalAmplitude ~ ConditionCode
+##   Estimated subject- and target-specific random intercepts
+##   are removed from the observed EEG amplitudes.
 ##
 ## Test:
-##   Treatment - Control fixed effect
+##   Main effect of JSD (High versus Low)
 ##
-## Condition coding:
-##   Control   = -1
-##   Treatment =  1
+## Effect coding:
+##   JSD: H = 1, L = -1
+##   Classifier: Congruent = 1, Incongruent = -1
 ##
 ## Permutation:
-##   Condition labels are shuffled unrestricted after marginalization
-##
-## EEG amplitudes are never permuted.
-## Only condition labels are permuted.
+##   Freedman-Lane residual permutation within subject-target
+##   pairs, synchronized across all channel-time points.
 ## ==========================================================
 
 rm(list = ls())
@@ -47,185 +38,207 @@ library(lmerTest)
 library(future)
 library(progressr)
 library(future.apply)
-
-if (!require("eegUtils", quietly = TRUE)) {
-  if (!require("remotes", quietly = TRUE)) {
-    install.packages(
-      "remotes",
-      repos = "https://cloud.r-project.org",
-      type = "source"
-    )
-  }
-
-  remotes::install_github("craddm/eegUtils", upgrade = "never")
-  library(eegUtils)
-}
-
+library(eegUtils)
 
 source("../R/tfce_functions.R")
 source("../R/other_functions.R")
 
-cat("\nStarting TFCE simple between-subject analysis...\n")
+cat("\nStarting fully crossed subject-item TFCE analysis...\n")
+
 
 ## ==========================================================
-## -1. Load EEG long-format data
+## 0. Load and prepare data
 ## ==========================================================
 
 designTable <- read.csv("../Data/09_designTable.csv")
 EEGlong <- read.csv("../Data/09_EEGdata_long.csv")
 
-print(names(designTable))
-print(names(EEGlong))
-
-## ==========================================================
-## 0. Prepare data
-## ==========================================================
-
 channels <- unique(EEGlong$Channel)
 times <- sort(unique(EEGlong$Time))
-subject <- unique(EEGlong$SubjID)
-target <- unique(EEGlong$Target)
 
 nChan <- length(channels)
 nTime <- length(times)
-nSubj <- length(subject)
-nTarget <- length(target)
+nSubj <- n_distinct(EEGlong$SubjID)
+nTarget <- n_distinct(EEGlong$Target)
 
-cat("Number of observations in EEGlong:", nrow(EEGlong), "\n")
+cat("Number of observations:", nrow(EEGlong), "\n")
 cat("Number of channels:", nChan, "\n")
 cat("Number of time points:", nTime, "\n")
 cat("Number of subjects:", nSubj, "\n")
-cat("Number of time targets:", nTarget, "\n")
+cat("Number of targets:", nTarget, "\n")
+
 
 ## ==========================================================
-## Basic checks
+## 0.1. Match intended and retained trials
 ## ==========================================================
 
-subject_item_units <- designTable %>% distinct(SubjID, Target)
+trial_keys <- c("SubjID", "Target", "Marker3")
 
-N_units = rep(NA, length(subject_item_units))
-for (u in seq_len(nrow(subject_item_units))) {
-  current_subject <- subject_item_units$SubjID[u]
-  current_item <- subject_item_units$Target[u]
-  
-  tmp <- designTable %>%
-    filter(SubjID == current_subject, Target == current_item)
-  
-  N_units[u] <- nrow(tmp)
-}
+stopifnot(
+  all(trial_keys %in% names(designTable)),
+  all(trial_keys %in% names(EEGlong)),!anyNA(designTable[trial_keys]),!anyNA(EEGlong[trial_keys]),!anyDuplicated(designTable[trial_keys])
+)
 
-cat("Basic design checks completed.\n")
-
-
-# Calculate the intended admissible transformation
-N_addtrans = prod(factorial(N_units))
-  
-cat("Number of intended admissble transformation:", N_addtrans, "\n")
-
-
-# Calculate the actual addmissible transformation
-## ==========================================================
-## Basic checks and permutation counts
-## ==========================================================
-
-# Assumes designTable has one row per planned trial.
-subject_item_units <- designTable %>%
-  ungroup() %>%
+# Number of intended trials within each subject-target pair.
+intended_counts <- designTable %>%
   count(SubjID, Target, name = "n_intended")
 
-# One row per retained trial is expected at each channel?Ctime point.
-n_map_points <- nChan * nTime
+# Identify retained trials in the EEG data.
+retained_trials <- EEGlong %>%
+  distinct(across(all_of(trial_keys)))
 
-eeg_counts <- EEGlong %>%
+# Check whether all retained trials exist in the design table.
+unmatched_trials <- anti_join(retained_trials, designTable, by = trial_keys)
+
+stopifnot(nrow(unmatched_trials) == 0L)
+
+# Retain only trials included in the EEG data.
+designTable <- designTable %>%
+  semi_join(retained_trials, by = trial_keys) %>%
   ungroup() %>%
-  count(SubjID, Target, Channel, Time, name = "n_at_point") %>%
-  group_by(SubjID, Target) %>%
-  summarise(
-    n_points = n(),
-    min_at_point = min(n_at_point),
-    max_at_point = max(n_at_point),
-    .groups = "drop"
-  )
+  mutate(TrialID = row_number())
 
-unit_counts <- full_join(
-  subject_item_units, eeg_counts,
-  by = c("SubjID", "Target")
-) %>%
-  mutate(
-    n_points = coalesce(n_points, 0L),
-    n_retained = case_when(
-      n_points == 0L ~ 0L,
-      n_points == n_map_points & min_at_point == max_at_point ~ min_at_point,
-      TRUE ~ NA_integer_
-    )
-  )
+nObs <- nrow(designTable)
 
-log10_intended <- sum(lfactorial(subject_item_units$n_intended)) / log(10)
+stopifnot(nObs > 0L)
+
+cat("Number of retained trials:", nObs, "\n")
+
+
+## ==========================================================
+## 0.2. Calculate admissible permutation counts
+## ==========================================================
+
+retained_counts <- designTable %>%
+  count(SubjID, Target, name = "n_retained")
+
+unit_counts <- intended_counts %>%
+  left_join(retained_counts, by = c("SubjID", "Target")) %>%
+  mutate(n_retained = coalesce(n_retained, 0L))
+
+log10_intended <-
+  sum(lfactorial(unit_counts$n_intended)) / log(10)
+
+log10_retained <-
+  sum(lfactorial(unit_counts$n_retained)) / log(10)
+
 cat(sprintf("log10 intended permutation count: %.3f\n", log10_intended))
 
-check_units <- unit_counts %>%
-  filter(is.na(n_intended) | is.na(n_retained) | n_retained > n_intended)
+cat(sprintf("log10 retained permutation count: %.3f\n", log10_retained))
 
-if (nrow(check_units) > 0L) {
-  print(check_units)
-  cat("Review these pairs before calculating a whole-map permutation count.\n")
-} else {
-  log10_retained <- sum(lfactorial(unit_counts$n_retained)) / log(10)
-  cat(sprintf("log10 estimated retained permutation count: %.3f\n",
-              log10_retained))
-}
+
+## ==========================================================
+## 0.3. Prepare predictors
+## ==========================================================
+
+designTable <- designTable %>%
+  mutate(
+    SubjID = factor(SubjID),
+    Target = factor(Target),
+    
+    JSD = case_when(JSD == "H" ~ 1, JSD == "L" ~ -1, TRUE ~ NA_real_),
+    
+    ClassifierCongruency = case_when(
+      ClassifierCongruency == "Congruent" ~ 1,
+      ClassifierCongruency == "Incongruent" ~ -1,
+      TRUE ~ NA_real_
+    ),
+    
+    NumbersofStorks =
+      as.numeric(scale(NumbersofStorks)),
+    
+    Frequency =
+      as.numeric(scale(log(Frequency))),
+    
+    LengthofDistrctor =
+      as.numeric(scale(LengthofDistrctor)),
+    
+    JSD_Classifier =
+      JSD * ClassifierCongruency
+  )
+
+stopifnot(
+  !anyNA(designTable$JSD),
+  !anyNA(designTable$ClassifierCongruency),
+  all(is.finite(designTable$NumbersofStorks)),
+  all(is.finite(designTable$Frequency)),
+  all(is.finite(designTable$LengthofDistrctor)),
+  is.numeric(designTable$CongruencySemanticCategories),
+  all(is.finite(designTable$CongruencySemanticCategories))
+)
+
+
+## ==========================================================
+## 0.4. Transfer predictors and TrialID to EEG data
+## ==========================================================
 
 EEGlong <- EEGlong %>%
   ungroup() %>%
-  mutate(
-    SubjID = factor(SubjID),
-    Target = factor(Target),
-    JSD = C(factor(JSD), contr.sum),
-    ClassifierCongruency = C(factor(ClassifierCongruency), contr.sum),
-    NumbersofStorks = as.numeric(scale(NumbersofStorks)),
-    Frequency = log(Frequency),
-    LengthofDistrctor = as.numeric(scale(LengthofDistrctor))
-  )
+  select(all_of(trial_keys), Channel, Time, Amplitude) %>%
+  left_join(designTable, by = trial_keys, relationship = "many-to-one") %>%
+  arrange(Channel, Time, TrialID)
+
+stopifnot(
+  !anyNA(EEGlong$TrialID),!anyNA(EEGlong[c("Channel", "Time")]),
+  all(is.finite(EEGlong$Amplitude)),!anyDuplicated(EEGlong[c("Channel", "Time", "TrialID")])
+)
+
+# Check whether every channel-time point contains
+# exactly the same set of retained trials.
+
+point_checks <- EEGlong %>%
+  group_by(Channel, Time) %>%
+  summarise(valid = identical(sort(TrialID), seq_len(nObs)), .groups = "drop")
+
+stopifnot(nrow(point_checks) == nChan * nTime, all(point_checks$valid))
+
+cat("Data preparation completed.\n")
 
 
-designTable <- designTable %>%
-  ungroup() %>%
-  mutate(
-    SubjID = factor(SubjID),
-    Target = factor(Target),
-    JSD = C(factor(JSD), contr.sum),
-    ClassifierCongruency = C(factor(ClassifierCongruency), contr.sum),
-    NumbersofStorks = as.numeric(scale(NumbersofStorks)),
-    Frequency = log(Frequency),
-    LengthofDistrctor = as.numeric(scale(LengthofDistrctor))
-  )
 ## ==========================================================
-## Step 0: Remove subject and item random effects
-##
-## For each channel-time point, fit:
-##
-##   Amplitude ~ ConditionCode +
-##     (1 | Subject) +
-##     (1 | Item)
-##
-## The marginalized response is:
-##
-##   fixed-effect fitted values + conditional residuals
-##
-## This removes the estimated subject- and item-specific
-## random intercepts while preserving the condition effect
-## and unexplained residual variation.
+## 0.5. Specify statistical models
 ## ==========================================================
 
-cat("Step 0: Removing subject and item random effects...\n")
+mixed_model <- Amplitude ~
+  NumbersofStorks +
+  Frequency +
+  LengthofDistrctor +
+  CongruencySemanticCategories +
+  ClassifierCongruency +
+  JSD +
+  JSD_Classifier +
+  (1 | SubjID) +
+  (1 | Target)
+
+full_model <- MarginalAmplitude ~
+  NumbersofStorks +
+  Frequency +
+  LengthofDistrctor +
+  CongruencySemanticCategories +
+  ClassifierCongruency +
+  JSD +
+  JSD_Classifier
+
+null_model <- update(full_model, . ~ . - JSD)
+
+local_model <- full_model
+
+term <- "JSD"
+
+
+## ==========================================================
+## Step 1. Remove subject and item random effects
+## ==========================================================
+
+cat("Step 1: Removing subject and item random effects...\n")
 
 marginal_dat <- EEGlong %>%
   group_by(Channel, Time) %>%
   group_modify( ~ {
-    fit <- lmer(Amplitude ~ NumbersofStorks + Frequency + LengthofDistrctor +
-                  ClassifierCongruency + JSD +
-                  (1 | SubjID) +
-                  (1 | Target), data = .x)
+    fit <- lmer(mixed_model,
+                data = .x,
+                REML = FALSE,
+                na.action = na.fail)
     
     fixed_fitted <- predict(fit, re.form = NA)
     
@@ -235,105 +248,117 @@ marginal_dat <- EEGlong %>%
       mutate(MarginalAmplitude =
                fixed_fitted +
                conditional_residuals)
+    
   }) %>%
   ungroup()
 
 cat("Marginalization stage completed.\n")
 
-## ==========================================================
-## -2. Function to compute the local t-map
-##
-## After marginalization, the local model is:
-##
-##   MarginalAmplitude ~ ConditionCode
-## ==========================================================
-
-
 
 ## ==========================================================
-## Step 1: Observed t-map
+## Step 2. Observed t-map
 ## ==========================================================
 
-cat("Step 1: Computing observed t-map...\n")
+cat("Step 2: Computing observed t-map...\n")
 
-t_Obs <- compute_map(marginal_dat, MarginalAmplitude ~ NumbersofStorks + Frequency + LengthofDistrctor +
-                  ClassifierCongruency + JSD, "JSDL", metric = "t")
+t_Obs <- compute_map(
+  data = marginal_dat,
+  full_model,
+  term,
+  channels = channels,
+  times = times,
+  metric = "t"
+)
+
+stopifnot(all(is.finite(t_Obs)))
 
 cat("Observed t-map completed.\n")
 
+
 ## ==========================================================
-## Step 2: Observed TFCE map
+## Step 3. Observed TFCE map
 ## ==========================================================
 
-cat("Step 2: Computing observed TFCE map...\n")
+cat("Step 3: Computing observed TFCE map...\n")
 
-graph = get_graph(channels, t_Obs)
+tfce_settings <- list(E = 1 / 2, H = 1, ndh = 500L)
 
-TFCE_Obs <- TFCE_transform(t_Obs, graph, E = 1/2, H = 1, ndh = 500L)
+time_window <- 52:168
+
+stopifnot(max(time_window) <= nTime)
+
+graph <- get_graph(channels, t_Obs)
+
+TFCE_Obs <- TFCE_transform(t_Obs,
+                           graph,
+                           E = tfce_settings$E,
+                           H = tfce_settings$H,
+                           ndh = tfce_settings$ndh)
+
+stopifnot(all(is.finite(TFCE_Obs)))
 
 cat("Observed TFCE map completed.\n")
 
+
 ## ==========================================================
-## Step 3: Permutation distribution
+## Step 4. Generate admissible permutations
 ## ==========================================================
 
 set.seed(123)
 
-n_perm <- 999
+n_perm <- 999L
 
-rperms <- replicate(
-  n_perm,
-  generate_perm_idx(
-    designTable,
-    block_cols = c("SubjID", "Target")
-  )
-)
+rperms <- replicate(n_perm, generate_perm_idx(designTable, block_cols = c("SubjID", "Target")))
 
-cat("Step 3: Starting permutation test:", n_perm , "permutations...\n")
+stopifnot(nrow(rperms) == nObs, ncol(rperms) == n_perm)
 
-## ------------------------------------------------------------
-## 3.1. Set up parallel processing
-## ------------------------------------------------------------
+cat("Permutation indices generated.\n")
 
-n_workers <- max(1, parallel::detectCores() - 1)
 
-plan(multisession, workers = n_workers -10)
+## ==========================================================
+## Step 5. Freedman-Lane permutation distribution
+## ==========================================================
 
-future::plan(future::sequential)
+cat("Step 5: Starting Freedman-Lane permutation test:",
+    n_perm,
+    "permutations...\n")
+
+
+## ----------------------------------------------------------
+## 5.1. Set up parallel processing
+## ----------------------------------------------------------
+
+n_workers <- max(1L, as.integer(future::availableCores()) - 1L)
+
+plan(multisession, workers = n_workers)
+
+# For sequential testing or debugging, use:
+# plan(sequential)
 
 handlers("txtprogressbar")
 
-## ------------------------------------------------------------
-## 3.2 Parallel permutation test
-## ------------------------------------------------------------
 
-full_model <- MarginalAmplitude ~
-  NumbersofStorks + Frequency + LengthofDistrctor +
-  CongruencySemanticCategories +
-  ClassifierCongruency + JSD + ClassifierCongruency:JSD
-
-null_model <- MarginalAmplitude ~
-  NumbersofStorks + Frequency + LengthofDistrctor +
-  CongruencySemanticCategories +
-  ClassifierCongruency + ClassifierCongruency:JSD
+## ----------------------------------------------------------
+## 5.2. Permutation test
+## ----------------------------------------------------------
 
 with_progress({
 
   progress_update <- progressor(along = seq_len(n_perm))
-
+  
   TFCE_extrema <- future_sapply(seq_len(n_perm), function(p) {
-
     perm_idx <- rperms[, p]
-
-    ## ----------------------------------------------------------
-    ## 3.1 Compute permutation t-map using Freedman-Lane
-    ## ----------------------------------------------------------
-
+    
+    
+    ## ----------------------------------------------------
+    ## 5.2.1. Compute permutation t-map
+    ## ----------------------------------------------------
+    
     t_perm <- freedman_lanePro(
       data = marginal_dat,
       formula_full = full_model,
       formula_null = null_model,
-      term = "JSD",
+      term = term,
       perm_idx = perm_idx,
       channel_col = "Channel",
       time_col = "Time",
@@ -342,95 +367,136 @@ with_progress({
       times = times,
       metric = "t"
     )
-
-    ## ----------------------------------------------------------
-    ## 3.2 Apply TFCE transformation
-    ## ----------------------------------------------------------
-
-    TFCE_perm <- TFCE_transform(
-      t_perm, graph,
-      E = 1/2, H = 1, ndh = 500L
-    )
-
-    ## ----------------------------------------------------------
-    ## 3.3 Extract permutation extrema
-    ## ----------------------------------------------------------
-
-    tfce_window <- TFCE_perm[, 52:168, drop = FALSE]
-
-    perm_extrema <- c(
-      perm_max = max(tfce_window, na.rm = TRUE),
-      perm_min = min(tfce_window, na.rm = TRUE)
-    )
-
+    
+    stopifnot(all(is.finite(t_perm)))
+    
+    
+    ## ----------------------------------------------------
+    ## 5.2.2. Apply TFCE transformation
+    ## ----------------------------------------------------
+    
+    TFCE_perm <- TFCE_transform(t_perm,
+                                graph,
+                                E = tfce_settings$E,
+                                H = tfce_settings$H,
+                                ndh = tfce_settings$ndh)
+    
+    stopifnot(all(is.finite(TFCE_perm)))
+    
+    
+    ## ----------------------------------------------------
+    ## 5.2.3. Extract permutation extrema
+    ## ----------------------------------------------------
+    
+    tfce_window <- TFCE_perm[, time_window, drop = FALSE]
+    
+    perm_extrema <- c(perm_max = max(tfce_window),
+                      perm_min = min(tfce_window))
+    
     progress_update()
+    
+    return(perm_extrema)
+    
+  }, 
 
-    perm_extrema
+    future.seed = TRUE,
+    future.packages = c("dplyr", "tidyr")
 
-  }, future.seed = TRUE,
-     future.packages = c("dplyr", "tidyr"))
+  )
+
 })
+
+plan(sequential)
 
 cat("Permutation testing completed.\n")
 
 
 ## ==========================================================
-## Step 4: TFCE-corrected significance
+## Step 6. TFCE-adjusted significance
 ## ==========================================================
 
-cat("Step 4: Computing TFCE-corrected significance...\n")
+cat("Step 6: Computing TFCE-adjusted p-values...\n")
 
 alpha <- 0.05
 
-## Step 4: Compute TFCE-adjusted p-values
+P_Values <- TFCE_adjusted_p(observed_map = TFCE_Obs,
+                            perm_max = TFCE_extrema["perm_max", ],
+                            perm_min = TFCE_extrema["perm_min", ])
 
-TFCE_p_adj <- TFCE_adjusted_p(
-  observed_map = TFCE_Obs,
-  perm_max = TFCE_extrema[1, ],
-  perm_min = TFCE_extrema[2, ]
-)
+stopifnot(identical(dimnames(P_Values), dimnames(TFCE_Obs)))
 
-stopifnot(identical(dimnames(TFCE_p_adj), dimnames(TFCE_Obs)))
+# Restrict statistical inference to the specified time window.
+outside_window <- setdiff(seq_len(nTime), time_window)
 
-cat("Number of points with TFCE-adjusted p <= 0.05:",
-    sum(TFCE_p_adj <= 0.05, na.rm = TRUE), "\n")
+P_Values[, outside_window] <- NA_real_
+
+Mask <- P_Values <= alpha
+
+cat("Number of significant channel-time points:",
+    sum(Mask, na.rm = TRUE),
+    "\n")
 
 cat("TFCE-corrected significance completed.\n")
 
 
 ## ==========================================================
-## Step 5: Store results
+## Step 7. Store results
 ## ==========================================================
-Mask <- P_Values <= alpha
-cat("Channel-time points with adjusted p <=", alpha, ":", sum(Mask), "\n")
-
-# 7. Save results ---------------------------------------------------------
 
 Results <- list(
   tObs = t_Obs,
+  
   TFCE_Obs = TFCE_Obs,
+  
   P_Values = P_Values,
+  
   Mask = Mask,
+  
   alpha = alpha,
+  
   n_perm = n_perm,
+  
   tfce_settings = tfce_settings,
+  
+  time_window = time_window,
+  
   permutation_extrema = TFCE_extrema,
+  
+  permutation_indices = rperms,
+  
   unit_counts = unit_counts,
+  
+  trial_keys = designTable %>%
+    select(TrialID, SubjID, Target, Marker3),
+  
   mixed_model = deparse1(mixed_model),
+  
   local_model = deparse1(local_model),
+  
+  full_model = deparse1(full_model),
+  
+  null_model = deparse1(null_model),
+  
   test = "High versus low JSD",
-  marginalization = "Estimated subject and target random intercepts removed",
-  permutation = "JSD labels shuffled within subject-target pairs"
+  
+  marginalization = paste("Estimated subject and target", "random intercepts removed"),
+  
+  permutation = paste(
+    "Freedman-Lane residual permutation",
+    "within subject-target pairs"
+  )
+  
 )
 
-dir.create("../Results", showWarnings = FALSE)
-result_file <- "../Results/09_TFCE_fully_crossed_subject_item_results.RData"
+dir.create("../Results", showWarnings = FALSE, recursive = TRUE)
+
+result_file <- paste0("../Results/",
+                      "09_TFCE_fully_crossed_subject_item_results.RData")
+
 save(Results, times, nChan, channels, file = result_file)
 
-cat(paste0(
-  "Fully crossed subject-item TFCE analysis ",
-  "completed and results saved.\n"
-))
+cat("Fully crossed subject-item TFCE analysis",
+    "completed and results saved.\n")
 ```
 
 ```{r, echo=TRUE}
