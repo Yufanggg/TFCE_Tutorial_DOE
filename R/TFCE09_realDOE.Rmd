@@ -63,7 +63,7 @@ if (!require("eegUtils", quietly = TRUE)) {
 
 
 source("../R/tfce_functions.R")
-source("../R/compute_map.R")
+source("../R/other_functions.R")
 
 cat("\nStarting TFCE simple between-subject analysis...\n")
 
@@ -281,6 +281,14 @@ set.seed(123)
 
 n_perm <- 999
 
+rperms <- replicate(
+  n_perm,
+  generate_perm_idx(
+    designTable,
+    block_cols = c("SubjID", "Target")
+  )
+)
+
 cat("Step 3: Starting permutation test:", n_perm , "permutations...\n")
 
 ## ------------------------------------------------------------
@@ -299,45 +307,72 @@ handlers("txtprogressbar")
 ## 3.2 Parallel permutation test
 ## ------------------------------------------------------------
 
+full_model <- MarginalAmplitude ~
+  NumbersofStorks + Frequency + LengthofDistrctor +
+  CongruencySemanticCategories +
+  ClassifierCongruency + JSD + ClassifierCongruency:JSD
+
+null_model <- MarginalAmplitude ~
+  NumbersofStorks + Frequency + LengthofDistrctor +
+  CongruencySemanticCategories +
+  ClassifierCongruency + ClassifierCongruency:JSD
+
 with_progress({
+
   progress_update <- progressor(along = seq_len(n_perm))
-  
+
   TFCE_extrema <- future_sapply(seq_len(n_perm), function(p) {
-    perm_info <- designTable %>% group_by(SubjID, Target) %>%
-      mutate(JSD = sample(JSD))
-    
-  perm_marginal_dat <- marginal_dat %>%
-    select(-JSD) %>% left_join(
-      perm_info %>% select(SubjID, Target, Marker3, JSD),
-      by = c('SubjID', 'Target', 'Marker3')
-      )
-  ## ----------------------------------------------------------
-  ## 3.1 Compute permutation t-map
-  ## ----------------------------------------------------------
-  t_perm <- compute_map(
-    perm_marginal_dat,
-    MarginalAmplitude ~ NumbersofStorks + Frequency + LengthofDistrctor +
-      ClassifierCongruency + JSD,
-    "JSDL",
-    metric = "t"
-  )
 
-  
-  TFCE_perm <- TFCE_transform(t_perm, graph, E = 1/2, H = 1, ndh = 500L)
+    perm_idx <- rperms[, p]
 
-  tfce_window <- TFCE_perm[, 52:168, drop = TRUE]
-  perm_extrema <- c(
-    perm_max = max(tfce_window, na.rm = TRUE),
-    perm_min = min(tfce_window, na.rm = TRUE)
+    ## ----------------------------------------------------------
+    ## 3.1 Compute permutation t-map using Freedman-Lane
+    ## ----------------------------------------------------------
+
+    t_perm <- freedman_lanePro(
+      data = marginal_dat,
+      formula_full = full_model,
+      formula_null = null_model,
+      term = "JSD",
+      perm_idx = perm_idx,
+      channel_col = "Channel",
+      time_col = "Time",
+      unit_col = "TrialID",
+      channels = channels,
+      times = times,
+      metric = "t"
     )
-  
-  progress_update()
-  
-  perm_extrema
-  }, future.seed = TRUE, future.packages = c("dplyr", "tidyr", "lme4", "lmerTest"))
-  })
+
+    ## ----------------------------------------------------------
+    ## 3.2 Apply TFCE transformation
+    ## ----------------------------------------------------------
+
+    TFCE_perm <- TFCE_transform(
+      t_perm, graph,
+      E = 1/2, H = 1, ndh = 500L
+    )
+
+    ## ----------------------------------------------------------
+    ## 3.3 Extract permutation extrema
+    ## ----------------------------------------------------------
+
+    tfce_window <- TFCE_perm[, 52:168, drop = FALSE]
+
+    perm_extrema <- c(
+      perm_max = max(tfce_window, na.rm = TRUE),
+      perm_min = min(tfce_window, na.rm = TRUE)
+    )
+
+    progress_update()
+
+    perm_extrema
+
+  }, future.seed = TRUE,
+     future.packages = c("dplyr", "tidyr"))
+})
 
 cat("Permutation testing completed.\n")
+
 
 ## ==========================================================
 ## Step 4: TFCE-corrected significance
