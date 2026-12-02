@@ -171,6 +171,42 @@ stopifnot(
 ## ==========================================================
 ## 0.4. Transfer predictors and TrialID to EEG data
 ## ==========================================================
+EEGlong <- EEGlong %>%
+  mutate(
+    SubjID = factor(SubjID),
+    Target = factor(Target),
+    
+    JSD = case_when(JSD == "H" ~ 1, JSD == "L" ~ -1, TRUE ~ NA_real_),
+    
+    ClassifierCongruency = case_when(
+      ClassifierCongruency == "Congruent" ~ 1,
+      ClassifierCongruency == "Incongruent" ~ -1,
+      TRUE ~ NA_real_
+    ),
+    
+    NumbersofStorks =
+      as.numeric(scale(NumbersofStorks)),
+    
+    Frequency =
+      as.numeric(scale(log(Frequency))),
+    
+    LengthofDistrctor =
+      as.numeric(scale(LengthofDistrctor)),
+    
+    JSD_Classifier =
+      JSD * ClassifierCongruency
+  )
+
+stopifnot(
+  !anyNA(EEGlong$JSD),
+  !anyNA(EEGlong$ClassifierCongruency),
+  all(is.finite(EEGlong$NumbersofStorks)),
+  all(is.finite(EEGlong$Frequency)),
+  all(is.finite(EEGlong$LengthofDistrctor)),
+  is.numeric(EEGlong$CongruencySemanticCategories),
+  all(is.finite(EEGlong$CongruencySemanticCategories))
+)
+
 
 EEGlong <- EEGlong %>%
   ungroup() %>%
