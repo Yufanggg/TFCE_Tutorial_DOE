@@ -171,7 +171,7 @@ stopifnot(
 ## ==========================================================
 ## 0.4. Transfer predictors and TrialID to EEG data
 ## ==========================================================
-EEGlong <- EEGlong %>%
+designTable <- EEGlong %>%
   mutate(
     SubjID = factor(SubjID),
     Target = factor(Target),
@@ -366,10 +366,10 @@ cat("Step 5: Starting Freedman-Lane permutation test:",
 
 n_workers <- max(1L, as.integer(future::availableCores()) - 1L)
 
-plan(multisession, workers = n_workers)
+#plan(multisession, workers = n_workers)
 
 # For sequential testing or debugging, use:
-# plan(sequential)
+plan(sequential)
 
 handlers("txtprogressbar")
 
