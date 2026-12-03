@@ -96,8 +96,19 @@ tfce_transform <- function(map, graph, E, H, ndh) {
   
 }
 
-
-TFCE_adjusted_p <- function(observed_map, perm_max, perm_min) {
+TFCE_adjusted_p <- function(TFCE_Obs, perm_max, perm_min) {
+  
+  stopifnot(
+    is.matrix(TFCE_Obs),
+    is.numeric(TFCE_Obs),
+    length(perm_max) > 0L,
+    length(perm_max) == length(perm_min),
+    all(is.finite(perm_max)),
+    all(is.finite(perm_min))
+  )
+  
+  n_perm <- length(perm_max)
+  
   P_Values <- matrix(
     NA_real_,
     nrow = nrow(TFCE_Obs),
@@ -107,25 +118,28 @@ TFCE_adjusted_p <- function(observed_map, perm_max, perm_min) {
   
   for (ch in seq_len(nrow(TFCE_Obs))) {
     for (t in seq_len(ncol(TFCE_Obs))) {
+      
+      obs <- TFCE_Obs[ch, t]
+      
+      if (!is.finite(obs))
+        next
+      
+      # Positive-tail adjusted p-value
       P_Values_r <-
-        (sum(perm_max >= TFCE_Obs[ch, t], na.rm = TRUE) + 1) /
+        (sum(perm_max >= obs) + 1) /
         (n_perm + 1)
       
+      # Negative-tail adjusted p-value
       P_Values_l <-
-        (sum(perm_min <= TFCE_Obs[ch, t], na.rm = TRUE) + 1) /
+        (sum(perm_min <= obs) + 1) /
         (n_perm + 1)
       
-      P_Values[ch, t] <- min(1, 2 * (min(P_Values_l, P_Values_r)))
+      # Two-sided adjusted p-value
+      P_Values[ch, t] <-
+        min(1, 2 * min(P_Values_l, P_Values_r))
     }
   }
   
-  ## Restore electrode-time dimensions
-  P_Values <- matrix(
-    P_Values,
-    nrow = nrow(observed_map),
-    ncol = ncol(observed_map),
-    dimnames = dimnames(observed_map)
-  )
-  
   return(P_Values)
 }
+
