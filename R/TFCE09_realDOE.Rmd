@@ -171,7 +171,7 @@ stopifnot(
 ## ==========================================================
 ## 0.4. Transfer predictors and TrialID to EEG data
 ## ==========================================================
-designTable <- EEGlong %>%
+EEGlong <- EEGlong %>%
   mutate(
     SubjID = factor(SubjID),
     Target = factor(Target),
@@ -373,7 +373,13 @@ plan(sequential)
 
 handlers("txtprogressbar")
 
-
+null_dat <- residualO_freedmanLane(
+  data = marginal_dat,
+  formula_null = null_model,
+  channel_col = "Channel",
+  time_col = "Time",
+  unit_col = "TrialID"
+)
 ## ----------------------------------------------------------
 ## 5.2. Permutation test
 ## ----------------------------------------------------------
@@ -390,19 +396,19 @@ with_progress({
     ## 5.2.1. Compute permutation t-map
     ## ----------------------------------------------------
     
-    t_perm <- freedman_lanePro(
-      data = marginal_dat,
-      formula_full = full_model,
-      formula_null = null_model,
-      term = term,
-      perm_idx = perm_idx,
-      channel_col = "Channel",
-      time_col = "Time",
-      unit_col = "TrialID",
-      channels = channels,
-      times = times,
-      metric = "t"
-    )
+    t_perm <- residualP_freedmanLane(
+        data = null_dat,
+        formula_full = full_model,
+        term = "JSD",
+        perm_idx = perm_idx,
+        channel_col = "Channel",
+        time_col = "Time",
+        unit_col = "TrialID",
+        channels = channels,
+        times = times,
+        metric = "t"
+      )
+
     
     stopifnot(all(is.finite(t_perm)))
     
@@ -424,7 +430,7 @@ with_progress({
     ## 5.2.3. Extract permutation extrema
     ## ----------------------------------------------------
     
-    tfce_window <- TFCE_perm[, time_window, drop = FALSE]
+    tfce_window <- TFCE_perm[, time_window]
     
     perm_extrema <- c(perm_max = max(tfce_window),
                       perm_min = min(tfce_window))
@@ -461,10 +467,10 @@ P_Values <- TFCE_adjusted_p(observed_map = TFCE_Obs,
 
 stopifnot(identical(dimnames(P_Values), dimnames(TFCE_Obs)))
 
-# Restrict statistical inference to the specified time window.
-outside_window <- setdiff(seq_len(nTime), time_window)
-
-P_Values[, outside_window] <- NA_real_
+# # Restrict statistical inference to the specified time window.
+# outside_window <- setdiff(seq_len(nTime), time_window)
+# 
+# P_Values[, outside_window] <- NA_real_
 
 Mask <- P_Values <= alpha
 

@@ -72,29 +72,95 @@ generate_perm_idx <- function(data, block_cols) {
     dplyr::pull(perm_idx)
 }
 
+residualO_freedmanLane <- function(
+    data,
+    formula_null,
+    channel_col = "Channel",
+    time_col = "Time",
+    unit_col = "TrialID") {
+  
+  stopifnot(
+    inherits(formula_null, "formula"),
+    all(c(channel_col, time_col, unit_col) %in% names(data)),
+    !anyDuplicated(c(channel_col, time_col, unit_col)),
+    !anyNA(data[c(channel_col, time_col, unit_col)])
+  )
+  
+  # Identify the expected observation indices.
+  unit_ids <- sort(unique(data[[unit_col]]))
+  
+  stopifnot(
+    length(unit_ids) > 0L,
+    all(unit_ids == seq_along(unit_ids))
+  )
+  
+  # Group data by channel and time.
+  grouped <- data %>%
+    dplyr::group_by(
+      .data[[channel_col]],
+      .data[[time_col]]
+    )
+  
+  results <- dplyr::group_modify(
+    grouped,
+    function(group_data, key) {
+      
+      # Ensure consistent observation ordering.
+      group_data <- dplyr::arrange(
+        group_data,
+        .data[[unit_col]]
+      )
+      
+      stopifnot(
+        nrow(group_data) == length(unit_ids),
+        all(group_data[[unit_col]] == unit_ids)
+      )
+      
+      # Fit the reduced model.
+      fit_null <- stats::lm(
+        formula_null,
+        data = group_data,
+        na.action = na.fail
+      )
+      
+      # Extract fitted values and residuals.
+      group_data$Y_hat_null <- fitted(fit_null)
+      group_data$residuals_null <- residuals(fit_null)
+      
+      return(group_data)
+    }
+  ) %>%
+    dplyr::ungroup()
+  
+  return(results)
+}
 
-freedman_lanePro <- function(data,
-                             formula_full,
-                             formula_null,
-                             term,
-                             perm_idx,
-                             channel_col = "Channel",
-                             time_col = "Time",
-                             unit_col = "TrialID",
-                             channels = NULL,
-                             times = NULL,
-                             metric = c("t", "p")) {
+
+residualP_freedmanLane <- function(
+    data,
+    formula_full,
+    term,
+    perm_idx,
+    channel_col = "Channel",
+    time_col = "Time",
+    unit_col = "TrialID",
+    channels = NULL,
+    times = NULL,
+    metric = c("t", "p")) {
   
   stopifnot(
     inherits(formula_full, "formula"),
-    inherits(formula_null, "formula"),
+    is.symbol(formula_full[[2]]),
     is.character(term),
     length(term) == 1L,
     !is.na(term),
-    # all(c(channel_col, time_col, unit_col) %in% names(data)),
-    channel_col != time_col,
-    !anyNA(data[c(channel_col, time_col, unit_col)]),
+    all(c(channel_col, time_col, unit_col,
+          "Y_hat_null", "residuals_null") %in% names(data)),
+    !anyDuplicated(c(channel_col, time_col, unit_col)),
+    !anyNA(data[c(channel_col, time_col, unit_col,
+                  "Y_hat_null", "residuals_null")]),
     length(perm_idx) > 0L,
+    is.numeric(perm_idx),
     !anyNA(perm_idx),
     all(sort(perm_idx) == seq_along(perm_idx))
   )
@@ -125,11 +191,6 @@ freedman_lanePro <- function(data,
   # Identify the response variable.
   response_var <- all.vars(formula_full)[1]
   
-  stopifnot(
-    identical(formula_full[[2]], formula_null[[2]]),
-    is.symbol(formula_full[[2]])
-  )
-  
   # Group data by channel and time.
   grouped <- dplyr::group_by(
     data,
@@ -152,19 +213,9 @@ freedman_lanePro <- function(data,
         all(group_data[[unit_col]] == seq_along(perm_idx))
       )
       
-      # Fit the reduced model.
-      fit_null <- stats::lm(
-        formula_null,
-        data = group_data,
-        na.action = na.fail
-      )
-      
-      # Extract fitted values and residuals.
-      Y_hat_null <- fitted(fit_null)
-      residuals_null <- residuals(fit_null)
-      
       # Construct the Freedman-Lane pseudo-response.
-      perm_Y <- Y_hat_null + residuals_null[perm_idx]
+      perm_Y <- group_data$Y_hat_null +
+        group_data$residuals_null[perm_idx]
       
       # Replace the original response.
       group_data[[response_var]] <- perm_Y
@@ -210,5 +261,6 @@ freedman_lanePro <- function(data,
   
   return(map)
 }
+
 
   
