@@ -255,11 +255,11 @@ full_model <- MarginalAmplitude ~
   JSD +
   JSD_Classifier
 
-null_model <- update(full_model, . ~ . - JSD)
+null_model <- update(full_model, . ~ . - ClassifierCongruency)
 
 local_model <- full_model
 
-term <- "JSD"
+term <- "ClassifierCongruency"
 
 
 ## ==========================================================
@@ -371,6 +371,7 @@ n_workers <- max(1L, as.integer(future::availableCores()) - 1L)
 # For sequential testing or debugging, use:
 plan(sequential)
 
+
 handlers("txtprogressbar")
 
 null_dat <- residualO_freedmanLane(
@@ -461,7 +462,7 @@ cat("Step 6: Computing TFCE-adjusted p-values...\n")
 
 alpha <- 0.05
 
-P_Values <- TFCE_adjusted_p(observed_map = TFCE_Obs,
+P_Values <- TFCE_adjusted_p(TFCE_Obs = TFCE_Obs,
                             perm_max = TFCE_extrema["perm_max", ],
                             perm_min = TFCE_extrema["perm_min", ])
 
@@ -519,7 +520,7 @@ Results <- list(
   
   null_model = deparse1(null_model),
   
-  test = "High versus low JSD",
+  test = "C+ versus C-",
   
   marginalization = paste("Estimated subject and target", "random intercepts removed"),
   
