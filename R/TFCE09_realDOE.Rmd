@@ -400,7 +400,7 @@ with_progress({
     t_perm <- residualP_freedmanLane(
         data = null_dat,
         formula_full = full_model,
-        term = "JSD",
+        term = term,
         perm_idx = perm_idx,
         channel_col = "Channel",
         time_col = "Time",
