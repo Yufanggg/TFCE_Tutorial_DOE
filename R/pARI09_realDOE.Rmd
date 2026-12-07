@@ -184,6 +184,230 @@ stopifnot(
   all(is.finite(designTable$CongruencySemanticCategories))
 )
 
+
+## ==========================================================
+## 0.4. Transfer predictors and TrialID to EEG data
+## ==========================================================
+EEGlong <- EEGlong %>%
+  mutate(SubjID = factor(SubjID), Target = factor(Target)) %>%
+  ungroup() %>%
+  select(all_of(trial_keys), Channel, Time, Amplitude) %>%
+  left_join(designTable %>%
+              select(all_of(trial_keys), TrialID, NumbersofStorks, Frequency,
+                     LengthofDistrctor, CongruencySemanticCategories,
+                     ClassifierCongruency, JSD, JSD_Classifier),
+            by = trial_keys, relationship = "many-to-one") %>%
+  arrange(Channel, Time, TrialID)
+
+stopifnot(
+  !anyNA(EEGlong$TrialID),!anyNA(EEGlong[c("Channel", "Time")]),
+  all(is.finite(EEGlong$Amplitude)),!anyDuplicated(EEGlong[c("Channel", "Time", "TrialID")])
+)
+
+# Check whether every channel-time point contains
+# exactly the same set of retained trials.
+
+point_checks <- EEGlong %>%
+  group_by(Channel, Time) %>%
+  summarise(valid = identical(sort(TrialID), seq_len(nObs)), .groups = "drop")
+
+stopifnot(nrow(point_checks) == nChan * nTime, all(point_checks$valid))
+
+cat("Data preparation completed.\n")
+
+
+## ==========================================================
+## 0.5. Specify statistical models
+## ==========================================================
+
+mixed_model <- Amplitude ~
+  NumbersofStorks +
+  Frequency +
+  LengthofDistrctor +
+  CongruencySemanticCategories +
+  ClassifierCongruency +
+  JSD +
+  JSD_Classifier +
+  (1 | SubjID) +
+  (1 | Target)
+
+full_model <- MarginalAmplitude ~
+  NumbersofStorks +
+  Frequency +
+  LengthofDistrctor +
+  CongruencySemanticCategories +
+  ClassifierCongruency +
+  JSD +
+  JSD_Classifier
+
+null_model <- update(full_model, . ~ . - ClassifierCongruency)
+
+local_model <- full_model
+
+term <- "ClassifierCongruency"
+
+
+## ==========================================================
+## Step 1. Remove subject and item random effects
+## ==========================================================
+
+cat("Step 1: Removing subject and item random effects...\n")
+
+marginal_dat <- EEGlong %>%
+  group_by(Channel, Time) %>%
+  group_modify( ~ {
+    fit <- lmer(mixed_model,
+                data = .x,
+                REML = FALSE,
+                na.action = na.fail)
+    
+    fixed_fitted <- predict(fit, re.form = NA)
+    
+    conditional_residuals <- residuals(fit)
+    
+    .x %>%
+      mutate(MarginalAmplitude =
+               fixed_fitted +
+               conditional_residuals)
+    
+  }) %>%
+  ungroup()
+
+cat("Marginalization stage completed.\n")
+rm(EEGlong, point_checks, retained_trials, unmatched_trials)
+gc()
+
+
+## ==========================================================
+## Step 2. Observed p-map
+## ==========================================================
+
+cat("Step 2: Computing observed p-map...\n")
+
+p_Obs <- compute_map(
+  data = marginal_dat,
+  full_model,
+  term,
+  channels = channels,
+  times = times,
+  metric = "p"
+)
+
+stopifnot(all(is.finite(p_Obs)))
+
+cat("Observed p-map completed.\n")
+
+P_Obs <- as.vector(p_Obs)
+stopifnot(identical(dim(p_Obs), c(nChan, nTime)),
+          length(P_Obs) == nChan * nTime,
+          all(P_Obs >= 0 & P_Obs <= 1))
+
+
+## ==========================================================
+## Step 3. Generate admissible permutation indices
+## ==========================================================
+
+set.seed(seed)
+rperms <- replicate(n_perm, generate_perm_idx(
+  designTable, block_cols = c("SubjID", "Target")))
+stopifnot(nrow(rperms) == nObs, ncol(rperms) == n_perm)
+
+# A manifest prevents mixing checkpoints from incompatible analyses.
+manifest <- list(
+  version = 1L, input_hash = input_hash,
+  full_model = deparse1(full_model),
+  null_model = deparse1(null_model),
+  mixed_model = deparse1(mixed_model), term = term,
+  seed = seed, n_perm = n_perm, rperms = rperms,
+  channels = channels, times = times,
+  P_Obs = P_Obs,
+  R_version = as.character(getRversion()),
+  lme4_version = as.character(packageVersion("lme4"))
+)
+manifest_file <- file.path(checkpoint_dir, "manifest.rds")
+
+# Write a new checkpoint only after the temporary file is complete.
+write_checkpoint <- function(object, path) {
+  tmp <- paste0(path, ".tmp")
+  saveRDS(object, tmp, compress = FALSE)
+  if (!file.rename(tmp, path)) stop("Cannot save checkpoint: ", path)
+  invisible(NULL)
+}
+
+if (file.exists(manifest_file)) {
+  if (!identical(readRDS(manifest_file), manifest)) {
+    stop("Checkpoint settings differ. Use a new checkpoint directory.")
+  }
+} else {
+  if (length(list.files(checkpoint_dir, pattern = "^perm_[0-9]+[.]rds$"))) {
+    stop("Permutation checkpoints exist without a manifest. Use a new directory.")
+  }
+  write_checkpoint(manifest, manifest_file)
+}
+rm(manifest)
+gc()
+
+## ==========================================================
+## Step 4. Freedman-Lane permutation p-value maps
+## ==========================================================
+
+cat("Preparing reduced-model residuals...\n")
+null_dat <- residualO_freedmanLane(
+  data = marginal_dat,
+  formula_null = null_model,
+  channel_col = "Channel",
+  time_col = "Time",
+  unit_col = "TrialID"
+)
+rm(marginal_dat)
+gc()
+
+# Sequential loop: write one complete p-map per permutation.
+# No large result matrix is allocated during model fitting.
+# Completed maps can be reused after an interrupted run.
+map_file <- function(b) file.path(checkpoint_dir, sprintf("perm_%05d.rds", b))
+valid_map <- function(x) {
+  is.numeric(x) && is.null(dim(x)) && length(x) == length(P_Obs) &&
+    all(is.finite(x)) && all(x >= 0 & x <= 1)
+}
+handlers("txtprogressbar")
+cat("Starting Freedman-Lane permutation test...\n")
+with_progress({
+  progress_update <- progressor(along = seq_len(n_perm))
+  for (b in seq_len(n_perm)) {
+    path <- map_file(b)
+    if (file.exists(path)) {
+      p_vec <- readRDS(path)
+      if (!valid_map(p_vec)) stop("Invalid checkpoint: ", path)
+    } else {
+      p_perm <- residualP_freedmanLane(
+        data = null_dat,
+        formula_full = full_model,
+        term = term,
+        perm_idx = rperms[, b],
+        channel_col = "Channel",
+        time_col = "Time",
+        unit_col = "TrialID",
+        channels = channels,
+        times = times,
+        metric = "p"
+      )
+      stopifnot(identical(dim(p_perm), dim(p_Obs)),
+                identical(dimnames(p_perm), dimnames(p_Obs)))
+      p_vec <- as.vector(p_perm)
+      stopifnot(valid_map(p_vec))
+      write_checkpoint(p_vec, path)
+      rm(p_perm)
+    }
+    rm(p_vec)
+    if (b %% 10L == 0L) gc(verbose = FALSE)
+    progress_update()
+  }
+})
+cat("Permutation testing completed.\n")
+rm(null_dat)
+gc()
+
 ## ==========================================================
 ## Step 5. Assemble full p-value matrix for pARI
 ## ==========================================================
