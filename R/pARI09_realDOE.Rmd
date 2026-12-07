@@ -1,5 +1,5 @@
 ---
-title: "TFCE08_crossed.Rmd"
+title: "TFCE09_realDOE.Rmd"
 author: "Yufang"
 date: "2026-07-08"
 output: html_document
@@ -39,11 +39,12 @@ library(future)
 library(progressr)
 library(future.apply)
 library(eegUtils)
+library(pARI)
 
-source("../R/tfce_functions.R")
+
 source("../R/other_functions.R")
 
-cat("\nStarting fully crossed subject-item TFCE analysis...\n")
+cat("\nStarting fully crossed subject-item pARI analysis...\n")
 
 
 ## ==========================================================
@@ -292,52 +293,28 @@ cat("Marginalization stage completed.\n")
 
 
 ## ==========================================================
-## Step 2. Observed t-map
+## Step 2. Observed p-map
 ## ==========================================================
 
-cat("Step 2: Computing observed t-map...\n")
+cat("Step 2: Computing observed p-map...\n")
 
-t_Obs <- compute_map(
+p_Obs <- compute_map(
   data = marginal_dat,
   full_model,
   term,
   channels = channels,
   times = times,
-  metric = "t"
+  metric = "p"
 )
 
-stopifnot(all(is.finite(t_Obs)))
+stopifnot(all(is.finite(p_Obs)))
 
-cat("Observed t-map completed.\n")
+cat("Observed p-map completed.\n")
 
-
-## ==========================================================
-## Step 3. Observed TFCE map
-## ==========================================================
-
-cat("Step 3: Computing observed TFCE map...\n")
-
-tfce_settings <- list(E = 1 / 2, H = 1, ndh = 500L)
-
-time_window <- 52:168
-
-stopifnot(max(time_window) <= nTime)
-
-graph <- get_graph(channels, t_Obs)
-
-TFCE_Obs <- TFCE_transform(t_Obs,
-                           graph,
-                           E = tfce_settings$E,
-                           H = tfce_settings$H,
-                           ndh = tfce_settings$ndh)
-
-stopifnot(all(is.finite(TFCE_Obs)))
-
-cat("Observed TFCE map completed.\n")
-
+P_Obs <- vector(p_Obs)
 
 ## ==========================================================
-## Step 4. Generate admissible permutations
+## Step 3. Observed p-map
 ## ==========================================================
 
 set.seed(123)
@@ -351,17 +328,13 @@ stopifnot(nrow(rperms) == nObs, ncol(rperms) == n_perm)
 cat("Permutation indices generated.\n")
 
 
-## ==========================================================
-## Step 5. Freedman-Lane permutation distribution
-## ==========================================================
-
-cat("Step 5: Starting Freedman-Lane permutation test:",
+cat("Step 3: Starting Freedman-Lane permutation test:",
     n_perm,
     "permutations...\n")
 
-
+P_Perm <- matrix(NA_real_, nrow = length(P_Obs), ncol = n_perm)
 ## ----------------------------------------------------------
-## 5.1. Set up parallel processing
+## 3.1. Set up parallel processing
 ## ----------------------------------------------------------
 
 n_workers <- max(1L, as.integer(future::availableCores()) - 1L)
@@ -382,7 +355,7 @@ null_dat <- residualO_freedmanLane(
   unit_col = "TrialID"
 )
 ## ----------------------------------------------------------
-## 5.2. Permutation test
+## 3.2. Permutation test
 ## ----------------------------------------------------------
 
 with_progress({
@@ -394,10 +367,10 @@ with_progress({
     
     
     ## ----------------------------------------------------
-    ## 5.2.1. Compute permutation t-map
+    ## 3.2.1. Compute permutation t-map
     ## ----------------------------------------------------
     
-    t_perm <- residualP_freedmanLane(
+    p_perm <- residualP_freedmanLane(
         data = null_dat,
         formula_full = full_model,
         term = term,
@@ -407,38 +380,18 @@ with_progress({
         unit_col = "TrialID",
         channels = channels,
         times = times,
-        metric = "t"
+        metric = "p"
       )
 
     
-    stopifnot(all(is.finite(t_perm)))
+    stopifnot(all(is.finite(p_perm)))
     
+    P_Perm[, p] <- vector(p_perm)
     
-    ## ----------------------------------------------------
-    ## 5.2.2. Apply TFCE transformation
-    ## ----------------------------------------------------
-    
-    TFCE_perm <- TFCE_transform(t_perm,
-                                graph,
-                                E = tfce_settings$E,
-                                H = tfce_settings$H,
-                                ndh = tfce_settings$ndh)
-    
-    stopifnot(all(is.finite(TFCE_perm)))
-    
-    
-    ## ----------------------------------------------------
-    ## 5.2.3. Extract permutation extrema
-    ## ----------------------------------------------------
-    
-    tfce_window <- TFCE_perm[, time_window]
-    
-    perm_extrema <- c(perm_max = max(tfce_window),
-                      perm_min = min(tfce_window))
     
     progress_update()
     
-    return(perm_extrema)
+    return(P_Perm)
     
   }, 
 
@@ -453,36 +406,44 @@ plan(sequential)
 
 cat("Permutation testing completed.\n")
 
+P <- cbind(P_Obs, P_Perm)
 
-## ==========================================================
-## Step 6. TFCE-adjusted significance
-## ==========================================================
+## ----------------------------------------------------------
+## pARI
+## ----------------------------------------------------------
+# Step 1: Calibration
+lambda <- lambdaOpt(
+  pvalues = P,
+  family = "simes",
+  alpha = 0.05,
+  delta = 0,
+  step.down = FALSE
+)
 
-cat("Step 6: Computing TFCE-adjusted p-values...\n")
+# Step 2: Construct the critical vector
+cv <- criticalVector(
+  pvalues = P,
+  family = "simes",
+  lambda = lambda,
+  alpha = 0.05,
+  delta = 0
+)
 
-alpha <- 0.05
+# Step 3: Lower bound on true discoveries
+d <- dI(
+  ix = selected_indices,
+  cv = cv,
+  pvalues = P[, 1],
+  iterative = FALSE,
+  approx = TRUE,
+  ncomb = 100
+)
 
-P_Values <- TFCE_adjusted_p(TFCE_Obs = TFCE_Obs,
-                            perm_max = TFCE_extrema["perm_max", ],
-                            perm_min = TFCE_extrema["perm_min", ])
-
-stopifnot(identical(dimnames(P_Values), dimnames(TFCE_Obs)))
-
-# # Restrict statistical inference to the specified time window.
-# outside_window <- setdiff(seq_len(nTime), time_window)
-# 
-# P_Values[, outside_window] <- NA_real_
-
-Mask <- P_Values <= alpha
-
-cat("Number of significant channel-time points:",
-    sum(Mask, na.rm = TRUE),
-    "\n")
-
-cat("TFCE-corrected significance completed.\n")
+# Step 4: Lower bound on TDP
+TDP <- d / length(selected_indices)
 
 
-## ==========================================================
+
 ## Step 7. Store results
 ## ==========================================================
 
@@ -553,14 +514,14 @@ source("../R/plot_eeg_map.R")
 mT <- Results$tObs
 mT[!Results$Mask] <- 0
 
-plot_eeg_map(mT, "TFCE-corrected Group Effect", times, nChan, channels)
+plot_eeg_map(mT, "TFCE-corrected Classifier Congruency Effect", times, nChan, channels)
 
 ## ==========================================================
 ## Step 7: Plot observed TFCE values
 ## ==========================================================
 
 plot_eeg_map(Results$TFCE_Obs,
-             "Observed TFCE Map: Group Effect Adjusted for Covariate",
+             "Observed TFCE Map: Classifier Congruency Effect Adjusted for Covariate",
              times,
              nChan, channels)
 ```
