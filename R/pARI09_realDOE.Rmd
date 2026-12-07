@@ -7,7 +7,7 @@ output: html_document
 
 ```{r, echo=TRUE, warning=FALSE, message=FALSE}
 ## ==========================================================
-## TFCE fully crossed subject-item analysis in R
+## pARI fully crossed subject-item analysis in R
 ##
 ## Input:
 ##   ../Data/09_designTable.csv
@@ -28,23 +28,38 @@ output: html_document
 ##   Freedman-Lane residual permutation within subject-target
 ##   pairs, synchronized across all channel-time points.
 ## ==========================================================
-
 rm(list = ls())
 
 library(dplyr)
 library(tidyr)
 library(lme4)
 library(lmerTest)
-library(future)
 library(progressr)
+library(future)
 library(future.apply)
 library(eegUtils)
 library(pARI)
+
+future::plan(future::sequential)
 
 
 source("../R/other_functions.R")
 
 cat("\nStarting fully crossed subject-item pARI analysis...\n")
+
+# Analysis settings. Use a NEW checkpoint directory if the model,
+# data, helper functions or permutation settings change.
+alpha <- 0.05
+n_perm <- 999L
+delta <- 0L
+seed <- 123L
+step_down <- FALSE
+checkpoint_dir <- "../Results/09_pARI_checkpoints"
+dir.create(checkpoint_dir, recursive = TRUE, showWarnings = FALSE)
+input_hash <- tools::md5sum(c("../Data/09_designTable.csv",
+                            "../Data/09_EEGdata_long.csv",
+                            "../R/other_functions.R"))
+stopifnot(!anyNA(input_hash))
 
 
 ## ==========================================================
@@ -132,6 +147,7 @@ cat(sprintf("log10 retained permutation count: %.3f\n", log10_retained))
 ## 0.3. Prepare predictors
 ## ==========================================================
 
+
 designTable <- designTable %>%
   mutate(
     SubjID = factor(SubjID),
@@ -168,361 +184,112 @@ stopifnot(
   all(is.finite(designTable$CongruencySemanticCategories))
 )
 
+## ==========================================================
+## Step 5. Assemble full p-value matrix for pARI
+## ==========================================================
+
+# Identity in column 1; one complete transformed p-map per column.
+# Allocate only ONCE, after large fitting objects have been released.
+m <- length(P_Obs)
+stopifnot(delta >= 0L, delta < m, alpha > 0, alpha < 1)
+P <- matrix(NA_real_, nrow = m, ncol = n_perm + 1L)
+P[, 1L] <- P_Obs
+for (b in seq_len(n_perm)) {
+  p_vec <- readRDS(map_file(b))
+  stopifnot(valid_map(p_vec))
+  P[, b + 1L] <- p_vec
+}
+rm(p_vec)
+gc()
+cat("Full p-value matrix:", nrow(P), "x", ncol(P), "\n")
 
 ## ==========================================================
-## 0.4. Transfer predictors and TrialID to EEG data
+## Step 6. Calibrate critical vector using pARI
 ## ==========================================================
-EEGlong <- EEGlong %>%
-  mutate(
-    SubjID = factor(SubjID),
-    Target = factor(Target),
-    
-    JSD = case_when(JSD == "H" ~ 1, JSD == "L" ~ -1, TRUE ~ NA_real_),
-    
-    ClassifierCongruency = case_when(
-      ClassifierCongruency == "Congruent" ~ 1,
-      ClassifierCongruency == "Incongruent" ~ -1,
-      TRUE ~ NA_real_
-    ),
-    
-    NumbersofStorks =
-      as.numeric(scale(NumbersofStorks)),
-    
-    Frequency =
-      as.numeric(scale(log(Frequency))),
-    
-    LengthofDistrctor =
-      as.numeric(scale(LengthofDistrctor)),
-    
-    JSD_Classifier =
-      JSD * ClassifierCongruency
-  )
 
-stopifnot(
-  !anyNA(EEGlong$JSD),
-  !anyNA(EEGlong$ClassifierCongruency),
-  all(is.finite(EEGlong$NumbersofStorks)),
-  all(is.finite(EEGlong$Frequency)),
-  all(is.finite(EEGlong$LengthofDistrctor)),
-  is.numeric(EEGlong$CongruencySemanticCategories),
-  all(is.finite(EEGlong$CongruencySemanticCategories))
+lambda <- pARI::lambdaOpt(
+  pvalues = P, family = "simes", alpha = alpha,
+  delta = delta, step.down = step_down
 )
-
-
-EEGlong <- EEGlong %>%
-  ungroup() %>%
-  select(all_of(trial_keys), Channel, Time, Amplitude) %>%
-  left_join(designTable, by = trial_keys, relationship = "many-to-one") %>%
-  arrange(Channel, Time, TrialID)
-
-stopifnot(
-  !anyNA(EEGlong$TrialID),!anyNA(EEGlong[c("Channel", "Time")]),
-  all(is.finite(EEGlong$Amplitude)),!anyDuplicated(EEGlong[c("Channel", "Time", "TrialID")])
+cv <- pARI::criticalVector(
+  pvalues = P, family = "simes", lambda = lambda,
+  alpha = alpha, delta = delta
 )
-
-# Check whether every channel-time point contains
-# exactly the same set of retained trials.
-
-point_checks <- EEGlong %>%
-  group_by(Channel, Time) %>%
-  summarise(valid = identical(sort(TrialID), seq_len(nObs)), .groups = "drop")
-
-stopifnot(nrow(point_checks) == nChan * nTime, all(point_checks$valid))
-
-cat("Data preparation completed.\n")
-
+stopifnot(length(cv) == m, all(is.finite(cv)))
 
 ## ==========================================================
-## 0.5. Specify statistical models
+## Step 7. Simultaneous lower confidence bounds on TDP
 ## ==========================================================
 
-mixed_model <- Amplitude ~
-  NumbersofStorks +
-  Frequency +
-  LengthofDistrctor +
-  CongruencySemanticCategories +
-  ClassifierCongruency +
-  JSD +
-  JSD_Classifier +
-  (1 | SubjID) +
-  (1 | Target)
-
-full_model <- MarginalAmplitude ~
-  NumbersofStorks +
-  Frequency +
-  LengthofDistrctor +
-  CongruencySemanticCategories +
-  ClassifierCongruency +
-  JSD +
-  JSD_Classifier
-
-null_model <- update(full_model, . ~ . - ClassifierCongruency)
-
-local_model <- full_model
-
-term <- "ClassifierCongruency"
-
-
-## ==========================================================
-## Step 1. Remove subject and item random effects
-## ==========================================================
-
-cat("Step 1: Removing subject and item random effects...\n")
-
-marginal_dat <- EEGlong %>%
-  group_by(Channel, Time) %>%
-  group_modify( ~ {
-    fit <- lmer(mixed_model,
-                data = .x,
-                REML = FALSE,
-                na.action = na.fail)
-    
-    fixed_fitted <- predict(fit, re.form = NA)
-    
-    conditional_residuals <- residuals(fit)
-    
-    .x %>%
-      mutate(MarginalAmplitude =
-               fixed_fitted +
-               conditional_residuals)
-    
-  }) %>%
-  ungroup()
-
-cat("Marginalization stage completed.\n")
-
-
-## ==========================================================
-## Step 2. Observed p-map
-## ==========================================================
-
-cat("Step 2: Computing observed p-map...\n")
-
-p_Obs <- compute_map(
-  data = marginal_dat,
-  full_model,
-  term,
-  channels = channels,
-  times = times,
-  metric = "p"
-)
-
-stopifnot(all(is.finite(p_Obs)))
-
-cat("Observed p-map completed.\n")
-
-P_Obs <- vector(p_Obs)
-
-## ==========================================================
-## Step 3. Observed p-map
-## ==========================================================
-
-set.seed(123)
-
-n_perm <- 999L
-
-rperms <- replicate(n_perm, generate_perm_idx(designTable, block_cols = c("SubjID", "Target")))
-
-stopifnot(nrow(rperms) == nObs, ncol(rperms) == n_perm)
-
-cat("Permutation indices generated.\n")
-
-
-cat("Step 3: Starting Freedman-Lane permutation test:",
-    n_perm,
-    "permutations...\n")
-
-P_Perm <- matrix(NA_real_, nrow = length(P_Obs), ncol = n_perm)
-## ----------------------------------------------------------
-## 3.1. Set up parallel processing
-## ----------------------------------------------------------
-
-n_workers <- max(1L, as.integer(future::availableCores()) - 1L)
-
-#plan(multisession, workers = n_workers)
-
-# For sequential testing or debugging, use:
-plan(sequential)
-
-
-handlers("txtprogressbar")
-
-null_dat <- residualO_freedmanLane(
-  data = marginal_dat,
-  formula_null = null_model,
-  channel_col = "Channel",
-  time_col = "Time",
-  unit_col = "TrialID"
-)
-## ----------------------------------------------------------
-## 3.2. Permutation test
-## ----------------------------------------------------------
-
-with_progress({
-
-  progress_update <- progressor(along = seq_len(n_perm))
-  
-  TFCE_extrema <- future_sapply(seq_len(n_perm), function(p) {
-    perm_idx <- rperms[, p]
-    
-    
-    ## ----------------------------------------------------
-    ## 3.2.1. Compute permutation t-map
-    ## ----------------------------------------------------
-    
-    p_perm <- residualP_freedmanLane(
-        data = null_dat,
-        formula_full = full_model,
-        term = term,
-        perm_idx = perm_idx,
-        channel_col = "Channel",
-        time_col = "Time",
-        unit_col = "TrialID",
-        channels = channels,
-        times = times,
-        metric = "p"
-      )
-
-    
-    stopifnot(all(is.finite(p_perm)))
-    
-    P_Perm[, p] <- vector(p_perm)
-    
-    
-    progress_update()
-    
-    return(P_Perm)
-    
-  }, 
-
-    future.seed = TRUE,
-    future.packages = c("dplyr", "tidyr")
-
-  )
-
-})
-
-plan(sequential)
-
-cat("Permutation testing completed.\n")
-
-P <- cbind(P_Obs, P_Perm)
-
-## ----------------------------------------------------------
-## pARI
-## ----------------------------------------------------------
-# Step 1: Calibration
-lambda <- lambdaOpt(
-  pvalues = P,
-  family = "simes",
-  alpha = 0.05,
-  delta = 0,
-  step.down = FALSE
-)
-
-# Step 2: Construct the critical vector
-cv <- criticalVector(
-  pvalues = P,
-  family = "simes",
-  lambda = lambda,
-  alpha = 0.05,
-  delta = 0
-)
-
-# Step 3: Lower bound on true discoveries
-d <- dI(
-  ix = selected_indices,
-  cv = cv,
-  pvalues = P[, 1],
-  iterative = FALSE,
-  approx = TRUE,
-  ncomb = 100
-)
-
-# Step 4: Lower bound on TDP
+# No region was specified: use the entire tested domain.
+# Change selected_indices later to any nonempty subset of rows of P.
+selected_indices <- seq_len(m)
+d <- pARI::dI(ix = selected_indices, cv = cv, pvalues = P[, 1L],
+             iterative = FALSE, approx = TRUE, ncomb = 100L)
 TDP <- d / length(selected_indices)
 
+# Strict comparison version, consistent with >= calibration.
+# Sorting once allows counts without constructing an s-by-s array.
+strict_tdp <- function(ix, p_obs, cv) {
+  stopifnot(length(ix) > 0L, !anyNA(ix), !anyDuplicated(ix),
+            all(ix %in% seq_along(p_obs)))
+  u <- seq_along(ix)
+  counts <- findInterval(cv[u], sort(p_obs[ix]), left.open = TRUE)
+  d <- max(0, counts - u + 1L)
+  list(size = length(ix), d = d, TDP = d / length(ix))
+}
+strict_result <- strict_tdp(selected_indices, P_Obs, cv)
+cat(sprintf("Package TDP lower bound: %.4f (%s/%d)\n", TDP, d, m))
+cat(sprintf("Strict-comparison TDP lower bound: %.4f\n", strict_result$TDP))
+if (!isTRUE(all.equal(as.numeric(d), as.numeric(strict_result$d)))) {
+  warning("Package and strict comparison bounds differ; inspect threshold ties and package conventions before reporting.")
+}
 
+# Mapping from matrix rows to electrode-time coordinates (column-major).
+# Helpers are expected to return channels as rows and times as columns.
+if (!is.null(rownames(p_Obs))) stopifnot(identical(rownames(p_Obs), as.character(channels)))
+if (!is.null(colnames(p_Obs))) stopifnot(isTRUE(all.equal(as.numeric(colnames(p_Obs)), as.numeric(times))))
+point_index <- data.frame(
+  index = seq_len(m), Channel = rep(channels, times = nTime),
+  Time = rep(times, each = nChan)
+)
 
-## Step 7. Store results
+## ==========================================================
+## Step 8. Save all results (including every permutation p-value)
 ## ==========================================================
 
 Results <- list(
-  tObs = t_Obs,
-  
-  TFCE_Obs = TFCE_Obs,
-  
-  P_Values = P_Values,
-  
-  Mask = Mask,
-  
-  alpha = alpha,
-  
-  n_perm = n_perm,
-  
-  tfce_settings = tfce_settings,
-  
-  time_window = time_window,
-  
-  permutation_extrema = TFCE_extrema,
-  
-  permutation_indices = rperms,
-  
+  p_Obs = p_Obs, P = P, cv = cv, lambda = lambda,
+  selected_indices = selected_indices, d = d, TDP = TDP,
+  strict_result = strict_result, point_index = point_index,
+  alpha = alpha, delta = delta, step_down = step_down,
+  n_perm = n_perm, seed = seed, permutation_indices = rperms,
   unit_counts = unit_counts,
-  
-  trial_keys = designTable %>%
-    select(TrialID, SubjID, Target, Marker3),
-  
-  mixed_model = deparse1(mixed_model),
-  
-  local_model = deparse1(local_model),
-  
-  full_model = deparse1(full_model),
-  
-  null_model = deparse1(null_model),
-  
+  trial_keys = designTable %>% select(TrialID, SubjID, Target, Marker3),
+  mixed_model = deparse1(mixed_model), full_model = deparse1(full_model),
+  null_model = deparse1(null_model), local_model = deparse1(local_model),
   test = "C+ versus C-",
-  
-  marginalization = paste("Estimated subject and target", "random intercepts removed"),
-  
-  permutation = paste(
-    "Freedman-Lane residual permutation",
-    "within subject-target pairs"
-  )
-  
+  marginalization = "Estimated subject and target random intercepts removed",
+  permutation = "Freedman-Lane residual permutation within subject-target pairs",
+  package_version = as.character(packageVersion("pARI")),
+  inference_note = "Approximate transformation validity; package and strict bounds stored separately"
 )
-
-dir.create("../Results", showWarnings = FALSE, recursive = TRUE)
-
-result_file <- paste0("../Results/",
-                      "09_TFCE_fully_crossed_subject_item_results.RData")
-
-save(Results, times, nChan, channels, file = result_file)
-
-cat("Fully crossed subject-item TFCE analysis",
-    "completed and results saved.\n")
-```
-
-```{r, echo=TRUE}
-rm(list = ls())
-load("../Results/09_TFCE_fully_crossed_subject_item_results.RData")
-source("../R/plot_eeg_map.R")
-## ==========================================================
-## Step 7: Plot significant effects
-## ==========================================================
-
-mT <- Results$tObs
-mT[!Results$Mask] <- 0
-
-plot_eeg_map(mT, "TFCE-corrected Classifier Congruency Effect", times, nChan, channels)
+result_file <- "../Results/09_pARI_fully_crossed_subject_item_results.RData"
+save(Results, times, nChan, channels, file = result_file, compress = FALSE)
+cat("Fully crossed subject-item pARI analysis completed and saved.\n")
 
 ## ==========================================================
-## Step 7: Plot observed TFCE values
+## Step 9. Examples of post-hoc region inference
 ## ==========================================================
+# After loading the saved Results object, for example:
+# ix <- which(Results$point_index$Time >= 300 &
+#             Results$point_index$Time <= 500)
+# region <- pARI::dI(ix = ix, cv = Results$cv,
+#                    pvalues = Results$P[, 1L], iterative = FALSE,
+#                    approx = TRUE, ncomb = 100L)
+# region / length(ix)
+# A singleton map only shows individually established discoveries;
+# it is not a map of region-wise TDP. No TFCE is performed.
 
-plot_eeg_map(Results$TFCE_Obs,
-             "Observed TFCE Map: Classifier Congruency Effect Adjusted for Covariate",
-             times,
-             nChan, channels)
 ```
 
