@@ -506,12 +506,12 @@ cat("Fully crossed subject-item pARI analysis completed and saved.\n")
 ## Step 9. Examples of post-hoc region inference
 ## ==========================================================
 # After loading the saved Results object, for example:
-# ix <- which(Results$point_index$Time >= 300 &
-#             Results$point_index$Time <= 500)
-# region <- pARI::dI(ix = ix, cv = Results$cv,
-#                    pvalues = Results$P[, 1L], iterative = FALSE,
-#                    approx = TRUE, ncomb = 100L)
-# region / length(ix)
+ix <- which(Results$point_index$Time >= 300 &
+            Results$point_index$Time <= 500)
+region <- pARI::dI(ix = ix, cv = Results$cv,
+                   pvalues = Results$P[, 1L], iterative = FALSE,
+                   approx = TRUE, ncomb = 100L)
+region / length(ix)
 # A singleton map only shows individually established discoveries;
 # it is not a map of region-wise TDP. No TFCE is performed.
 
