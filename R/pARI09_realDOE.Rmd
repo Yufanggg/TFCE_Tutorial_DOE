@@ -770,55 +770,36 @@ cat("Critical vector length:", length(cv), "\n")
 # 8.1. Package-based calculation
 # ----------------------------------------------------------
 
-package_tdp <- function(
-
-    ix,
-
-    p_obs = P_Obs_cal,
-
-    critical_vector = cv
-
-) {
-
+package_tdp <- function(ix,
+                        
+                        p_obs = P_Obs_cal,
+                        
+                        critical_vector = cv) {
   if (length(ix) == 0L) {
-
-    return(
-      list(
-        size = 0L,
-        d = 0L,
-        TDP = NA_real_
-      )
-    )
+    return(list(size = 0L, d = 0L, TDP = NA_real_))
   }
-
-  stopifnot(
-    !anyNA(ix),
-    !anyDuplicated(ix),
-    all(ix %in% seq_along(p_obs))
-  )
-
+  
+  stopifnot(!anyNA(ix), !anyDuplicated(ix), all(ix %in% seq_along(p_obs)))
+  
   d <- pARI::dI(
-
     ix = ix,
-
+    
     cv = critical_vector,
-
-    pvalues = p_obs,
-
+    
+    pvalues = p_Obs_full,
+    
     iterative = FALSE,
-
+    
     approx = TRUE,
-
+    
     ncomb = 100L
   )
-
+  
   d <- as.numeric(d)
-
-  list(
-    size = length(ix),
-    d = d,
-    TDP = d / length(ix)
-  )
+  
+  list(size = length(ix),
+       d = d,
+       TDP = d / length(ix))
 }
 
 
@@ -826,30 +807,17 @@ package_tdp <- function(
 # 8.2. Strict-comparison calculation
 # ----------------------------------------------------------
 
-strict_tdp <- function(
-
-    ix,
-
-    p_obs = P_Obs_cal,
-
-    critical_vector = cv
-
-) {
-
+strict_tdp <- function(ix,
+                       
+                       p_obs = P_Obs_cal,
+                       
+                       critical_vector = cv) {
   if (length(ix) == 0L) {
-
-    return(
-      list(
-        size = 0L,
-        d = 0L,
-        TDP = NA_real_
-      )
-    )
+    return(list(size = 0L, d = 0L, TDP = NA_real_))
   }
 
   stopifnot(
-    !anyNA(ix),
-    !anyDuplicated(ix),
+    !anyNA(ix),!anyDuplicated(ix),
     all(ix %in% seq_along(p_obs)),
     length(critical_vector) >= length(ix)
   )
@@ -860,25 +828,11 @@ strict_tdp <- function(
 
   sorted_p <- sort(p_obs[ix])
 
-  counts <- findInterval(
+  counts <- findInterval(critical_vector[u], sorted_p, left.open = TRUE)
 
-    critical_vector[u],
+  d <- max(0, counts - u + 1L)
 
-    sorted_p,
-
-    left.open = TRUE
-  )
-
-  d <- max(
-    0,
-    counts - u + 1L
-  )
-
-  list(
-    size = s,
-    d = d,
-    TDP = d / s
-  )
+  list(size = s, d = d, TDP = d / s)
 }
 
 
@@ -888,28 +842,16 @@ strict_tdp <- function(
 
 selected_indices <- seq_len(m_cal)
 
-package_result <- package_tdp(
-  selected_indices
-)
+package_result <- package_tdp(selected_indices)
 
-strict_result <- strict_tdp(
-  selected_indices
-)
+strict_result <- strict_tdp(selected_indices)
 
 print(package_result)
 
 print(strict_result)
 
-if (!isTRUE(
-  all.equal(
-    package_result$d,
-    strict_result$d
-  )
-)) {
-
-  warning(
-    "Package and strict-comparison bounds differ."
-  )
+if (!isTRUE(all.equal(package_result$d, strict_result$d))) {
+  warning("Package and strict-comparison bounds differ.")
 }
 
 
@@ -917,30 +859,21 @@ if (!isTRUE(
 # 8.4. Singleton inference
 # ----------------------------------------------------------
 
-singleton_discovery <- as.integer(
-  P_Obs_cal < cv[1L]
-)
+singleton_discovery <- as.integer(P_Obs_cal < cv[1L])
 
 singleton_map <- matrix(
-
   singleton_discovery,
-
+  
   nrow = nChan,
-
+  
   ncol = nTime_cal,
-
-  dimnames = list(
-    channels,
-    times_cal
-  )
+  
+  dimnames = list(channels, times_cal)
 )
 
-cat(
-  "Number of singleton discoveries:",
-  sum(singleton_discovery),
-  "\n"
-)
-
+cat("Number of singleton discoveries:",
+    sum(singleton_discovery),
+    "\n")
 
 # ----------------------------------------------------------
 # 8.5. Display discoveries on the full EEG grid
@@ -948,25 +881,18 @@ cat(
 # Locations outside the calibration family receive NA.
 # ----------------------------------------------------------
 
-singleton_full <- rep(
-  NA_integer_,
-  m_full
-)
+singleton_full <- rep(NA_integer_, m_full)
 
 singleton_full[cal_idx] <- singleton_discovery
 
 singleton_map_full <- matrix(
-
   singleton_full,
-
+  
   nrow = nChan,
-
+  
   ncol = nTime_full,
-
-  dimnames = list(
-    channels,
-    times_all
-  )
+  
+  dimnames = list(channels, times_all)
 )
 
 
