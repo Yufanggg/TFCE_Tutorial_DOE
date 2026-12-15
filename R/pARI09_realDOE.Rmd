@@ -9,20 +9,21 @@ output: html_document
 ## ==========================================================
 ## pARI: Fully crossed subject-item EEG analysis
 ##
-## Reference family:
+## Statistical estimation:
+##   All electrodes and all available time points
+##
+## Calibration and inference:
 ##   All electrodes at time-point indices 52:168
 ##
 ## Tested effect:
-##   ClassifierCongruency (Congruent vs. Incongruent)
+##   ClassifierCongruency
 ##
 ## Marginalization:
-##   Remove estimated subject- and target-specific
-##   random intercepts.
+##   Remove estimated subject and target random intercepts
 ##
 ## Permutation:
-##   Freedman-Lane residual permutation within
-##   subject-target pairs, synchronized across
-##   all electrode-time points.
+##   Freedman-Lane residual permutation within subject-target
+##   pairs, synchronized across the entire EEG map
 ## ==========================================================
 
 rm(list = ls())
@@ -38,15 +39,13 @@ library(eegUtils)
 library(pARI)
 library(ggplot2)
 
-
 future::plan(future::sequential)
 
 source("../R/other_functions.R")
 
-cat("\nStarting fully crossed subject-item pARI analysis...\n")
 
 ## ==========================================================
-## Analysis settings
+## 0. Analysis settings
 ## ==========================================================
 
 alpha <- 0.05
@@ -55,34 +54,25 @@ delta <- 0L
 seed <- 123L
 step_down <- FALSE
 
-# Reference family: indices, NOT milliseconds
+# Calibration window
+# These are time-point indices, not milliseconds
+
 time_idx <- 52:168
 
-# Moving-window visualization settings
+# Moving-window half-width
 half_width <- 5L
 
-# Optional electrode coordinates for scalp visualization.
-# CSV must contain Channel, x, y.
-electrode_coord_file <- NULL
-
 # Output directories
-checkpoint_dir <- "../Results/09_pARI_checkpoints_52_168"
-figure_dir <- "../Results/09_pARI_figures_52_168"
 
-dir.create(
-  checkpoint_dir,
-  recursive = TRUE,
-  showWarnings = FALSE
-)
+checkpoint_dir <- "../Results/09_pARI_checkpoints_full"
 
-dir.create(
-  figure_dir,
-  recursive = TRUE,
-  showWarnings = FALSE
-)
+figure_dir <- "../Results/09_pARI_figures_full_cal_52_168"
 
-result_file <-
-  "../Results/09_pARI_fully_crossed_52_168.RData"
+result_file <- "../Results/09_pARI_full_cal_52_168.RData"
+
+dir.create(checkpoint_dir, recursive = TRUE, showWarnings = FALSE)
+
+dir.create(figure_dir, recursive = TRUE, showWarnings = FALSE)
 
 input_hash <- tools::md5sum(
   c(
@@ -94,241 +84,170 @@ input_hash <- tools::md5sum(
 
 stopifnot(!anyNA(input_hash))
 
+
 ## ==========================================================
-## Step 0. Load and prepare data
+## 1. Load the complete EEG dataset
 ## ==========================================================
 
-designTable <- read.csv(
-  "../Data/09_designTable.csv"
-)
+designTable <- read.csv("../Data/09_designTable.csv")
 
-EEGlong <- read.csv(
-  "../Data/09_EEGdata_long.csv"
-)
+EEGlong <- read.csv("../Data/09_EEGdata_long.csv")
 
 channels <- unique(EEGlong$Channel)
 
-# Original complete time axis
+# Complete time axis
+
 times_all <- sort(unique(EEGlong$Time))
 
-stopifnot(
-  !anyNA(EEGlong[c("Channel", "Time")]),
-  max(time_idx) <= length(times_all),
-  min(time_idx) >= 1L,
-  !anyDuplicated(time_idx)
-)
-
-# Time values corresponding to indices 52:168
-times <- times_all[time_idx]
-
 nChan <- length(channels)
-nTime <- length(times)
+nTime_full <- length(times_all)
 
-stopifnot(nTime == 117L)
+m_full <- nChan * nTime_full
 
-nSubj <- n_distinct(EEGlong$SubjID)
-nTarget <- n_distinct(EEGlong$Target)
+# Calibration time axis
 
-cat("Original number of time points:",
-    length(times_all), "\n")
-
-cat("Selected time-point indices:",
-    min(time_idx), "to", max(time_idx), "\n")
-
-cat("Corresponding time values:",
-    min(times), "to", max(times), "\n")
-
-cat("Number of channels:", nChan, "\n")
-cat("Number of selected time points:", nTime, "\n")
-cat("Number of subjects:", nSubj, "\n")
-cat("Number of targets:", nTarget, "\n")
-cat("Number of hypotheses:", nChan * nTime, "\n")
-
-## ==========================================================
-## Step 0.1. Match intended and retained trials
-## ==========================================================
-
-trial_keys <- c(
-  "SubjID",
-  "Target",
-  "Marker3"
+stopifnot(
+  min(time_idx) >= 1L,
+  max(time_idx) <= nTime_full,!anyDuplicated(time_idx),!is.unsorted(time_idx)
 )
+
+times_cal <- times_all[time_idx]
+
+nTime_cal <- length(times_cal)
+
+m_cal <- nChan * nTime_cal
+
+cat("Number of electrodes:", nChan, "\n")
+
+cat("Full time points:", nTime_full, "\n")
+cat("Calibration time points:", nTime_cal, "\n")
+
+cat("Full hypotheses:", m_full, "\n")
+cat("Calibration hypotheses:", m_cal, "\n")
+
+cat("Calibration time range:", range(times_cal), "\n")
+
+# IMPORTANT:
+# Do not filter EEGlong by time at this stage.
+
+## ==========================================================
+## 1.1. Match intended and retained trials
+## ==========================================================
+
+trial_keys <- c("SubjID", "Target", "Marker3")
 
 stopifnot(
   all(trial_keys %in% names(designTable)),
-  all(trial_keys %in% names(EEGlong)),
-  !anyNA(designTable[trial_keys]),
-  !anyNA(EEGlong[trial_keys]),
-  !anyDuplicated(designTable[trial_keys])
+  all(trial_keys %in% names(EEGlong)),!anyNA(designTable[trial_keys]),!anyNA(EEGlong[trial_keys]),!anyDuplicated(designTable[trial_keys])
 )
 
-# Number of intended trials within each
-# subject-target pair
 intended_counts <- designTable %>%
-  count(
-    SubjID,
-    Target,
-    name = "n_intended"
-  )
+  count(SubjID, Target, name = "n_intended")
 
-# Identify retained trials before restricting time.
-# This preserves the original trial-selection definition.
 retained_trials <- EEGlong %>%
   distinct(across(all_of(trial_keys)))
 
-unmatched_trials <- anti_join(
-  retained_trials,
-  designTable,
-  by = trial_keys
-)
+unmatched_trials <- anti_join(retained_trials, designTable, by = trial_keys)
 
 stopifnot(nrow(unmatched_trials) == 0L)
 
 designTable <- designTable %>%
-  semi_join(
-    retained_trials,
-    by = trial_keys
-  ) %>%
+  semi_join(retained_trials, by = trial_keys) %>%
   ungroup() %>%
   mutate(TrialID = row_number())
 
 nObs <- nrow(designTable)
 
+nSubj <- n_distinct(designTable$SubjID)
+
+nTarget <- n_distinct(designTable$Target)
+
 stopifnot(nObs > 0L)
 
-cat("Number of retained trials:", nObs, "\n")
+cat("Subjects:", nSubj, "\n")
+cat("Targets:", nTarget, "\n")
+cat("Retained trials:", nObs, "\n")
 
 
 ## ==========================================================
-## Step 0.2. Restrict the reference family
-## ==========================================================
-
-EEGlong <- EEGlong %>%
-  filter(Time %in% times)
-
-stopifnot(
-  n_distinct(EEGlong$Time) == nTime,
-  n_distinct(EEGlong$Channel) == nChan,
-  setequal(unique(EEGlong$Time), times),
-  setequal(unique(EEGlong$Channel), channels)
-)
-
-cat("Number of observations in reference family:",
-    nrow(EEGlong), "\n")
-
-## ==========================================================
-## Step 0.3. Calculate admissible permutation counts
+## 1.2. Calculate admissible permutation counts
 ## ==========================================================
 
 retained_counts <- designTable %>%
-  count(
-    SubjID,
-    Target,
-    name = "n_retained"
-  )
+  count(SubjID, Target, name = "n_retained")
 
 unit_counts <- intended_counts %>%
-  left_join(
-    retained_counts,
-    by = c("SubjID", "Target")
-  ) %>%
-  mutate(
-    n_retained = coalesce(n_retained, 0L)
-  )
+  left_join(retained_counts, by = c("SubjID", "Target")) %>%
+  mutate(n_retained = coalesce(n_retained, 0L))
 
-log10_intended <-
-  sum(lfactorial(unit_counts$n_intended)) /
-  log(10)
+log10_intended <- sum(lfactorial(unit_counts$n_intended)) / log(10)
 
-log10_retained <-
-  sum(lfactorial(unit_counts$n_retained)) /
-  log(10)
+log10_retained <- sum(lfactorial(unit_counts$n_retained)) / log(10)
 
-cat(
-  sprintf(
-    "log10 intended permutation count: %.3f\n",
-    log10_intended
-  )
-)
+cat("log10 intended permutations:", log10_intended, "\n")
 
-cat(
-  sprintf(
-    "log10 retained permutation count: %.3f\n",
-    log10_retained
-  )
-)
+cat("log10 retained permutations:", log10_retained, "\n")
 
 if (log10_retained == 0) {
-  stop("No nonidentity within-block permutations available.")
+  stop("No nonidentity permutations available.")
 }
 
+
 ## ==========================================================
-## Step 0.4. Prepare predictors
+## 1.3. Prepare predictors
 ## ==========================================================
 
 designTable <- designTable %>%
   mutate(
     SubjID = factor(SubjID),
+    
     Target = factor(Target),
-
-    JSD = case_when(
-      JSD == "H" ~ 1,
-      JSD == "L" ~ -1,
-      TRUE ~ NA_real_
-    ),
-
+    
+    JSD = case_when(JSD == "H" ~ 1, JSD == "L" ~ -1, TRUE ~ NA_real_),
+    
     ClassifierCongruency = case_when(
       ClassifierCongruency == "Congruent" ~ 1,
       ClassifierCongruency == "Incongruent" ~ -1,
       TRUE ~ NA_real_
     ),
-
+    
     NumbersofStorks =
       as.numeric(scale(NumbersofStorks)),
-
+    
     Frequency =
       as.numeric(scale(log(Frequency))),
-
+    
     LengthofDistrctor =
       as.numeric(scale(LengthofDistrctor)),
-
+    
     JSD_Classifier =
       JSD * ClassifierCongruency
   )
 
 stopifnot(
-  !anyNA(designTable$JSD),
-  !anyNA(designTable$ClassifierCongruency),
+  !anyNA(designTable$JSD),!anyNA(designTable$ClassifierCongruency),
   all(is.finite(designTable$NumbersofStorks)),
   all(is.finite(designTable$Frequency)),
   all(is.finite(designTable$LengthofDistrctor)),
   is.numeric(designTable$CongruencySemanticCategories),
-  all(is.finite(designTable$CongruencySemanticCategories))
+  all(is.finite(
+    designTable$CongruencySemanticCategories
+  ))
 )
 
+
 ## ==========================================================
-## Step 0.5. Transfer predictors and TrialID to EEG data
+## 1.4. Transfer predictors to the full EEG dataset
 ## ==========================================================
 
 EEGlong <- EEGlong %>%
   mutate(
-    SubjID = factor(
-      SubjID,
-      levels = levels(designTable$SubjID)
-    ),
-
-    Target = factor(
-      Target,
-      levels = levels(designTable$Target)
-    )
+    SubjID = factor(SubjID, levels = levels(designTable$SubjID)),
+    
+    Target = factor(Target, levels = levels(designTable$Target))
   ) %>%
   ungroup() %>%
-  select(
-    all_of(trial_keys),
-    Channel,
-    Time,
-    Amplitude
-  ) %>%
+  select(all_of(trial_keys), Channel, Time, Amplitude) %>%
   left_join(
     designTable %>%
       select(
@@ -342,46 +261,31 @@ EEGlong <- EEGlong %>%
         JSD,
         JSD_Classifier
       ),
+    
     by = trial_keys,
+    
     relationship = "many-to-one"
+    
   ) %>%
-  arrange(
-    Channel,
-    Time,
-    TrialID
-  )
+  arrange(Channel, Time, TrialID)
 
 stopifnot(
-  !anyNA(EEGlong$TrialID),
-  !anyNA(EEGlong[c("Channel", "Time")]),
-  all(is.finite(EEGlong$Amplitude)),
-  !anyDuplicated(
-    EEGlong[c("Channel", "Time", "TrialID")]
-  )
+  !anyNA(EEGlong$TrialID),!anyNA(EEGlong[c("Channel", "Time")]),
+  all(is.finite(EEGlong$Amplitude)),!anyDuplicated(EEGlong[c("Channel", "Time", "TrialID")])
 )
 
-# Check whether every electrode-time point
-# contains the same set of retained trials.
+# Every electrode-time point must contain
+# the same retained trials.
 
 point_checks <- EEGlong %>%
   group_by(Channel, Time) %>%
-  summarise(
-    valid = identical(
-      sort(TrialID),
-      seq_len(nObs)
-    ),
-    .groups = "drop"
-  )
+  summarise(valid = identical(sort(TrialID), seq_len(nObs)), .groups = "drop")
 
-stopifnot(
-  nrow(point_checks) == nChan * nTime,
-  all(point_checks$valid)
-)
+stopifnot(nrow(point_checks) == m_full, all(point_checks$valid))
 
-cat("Data preparation completed.\n")
 
 ## ==========================================================
-## Step 0.6. Specify statistical models
+## 1.5. Specify statistical models
 ## ==========================================================
 
 mixed_model <- Amplitude ~
@@ -395,6 +299,7 @@ mixed_model <- Amplitude ~
   (1 | SubjID) +
   (1 | Target)
 
+
 full_model <- MarginalAmplitude ~
   NumbersofStorks +
   Frequency +
@@ -404,306 +309,220 @@ full_model <- MarginalAmplitude ~
   JSD +
   JSD_Classifier
 
-null_model <- update(
-  full_model,
-  . ~ . - ClassifierCongruency
-)
 
-local_model <- full_model
+null_model <- update(full_model, . ~ . - ClassifierCongruency)
 
 term <- "ClassifierCongruency"
 
-
 ## ==========================================================
-## Step 1. Remove subject and item random effects
+## 2. Remove estimated random intercepts
+##
+## Scope: Full EEG map
 ## ==========================================================
 
-cat(
-  "Step 1: Removing subject and item random effects...\n"
-)
+cat("Removing subject and target random intercepts...\n")
 
 marginal_dat <- EEGlong %>%
   group_by(Channel, Time) %>%
-  group_modify(~ {
-
-    fit <- lmer(
-      mixed_model,
-      data = .x,
-      REML = FALSE,
-      na.action = na.fail
-    )
-
-    fixed_fitted <- predict(
-      fit,
-      re.form = NA
-    )
-
+  group_modify( ~ {
+    fit <- lmer(mixed_model,
+                data = .x,
+                REML = FALSE,
+                na.action = na.fail)
+    
+    fixed_fitted <- predict(fit, re.form = NA)
+    
     conditional_residuals <- residuals(fit)
-
+    
     .x %>%
-      mutate(
-        MarginalAmplitude =
-          fixed_fitted +
-          conditional_residuals
-      )
-
+      mutate(MarginalAmplitude =
+               fixed_fitted + conditional_residuals)
+    
   }) %>%
   ungroup()
 
-cat("Marginalization stage completed.\n")
-
-rm(
-  EEGlong,
-  point_checks,
-  retained_trials,
-  unmatched_trials
-)
+rm(EEGlong, point_checks, retained_trials, unmatched_trials)
 
 gc()
 
 
 ## ==========================================================
-## Step 2. Observed statistical maps
+## 3. Calculate observed statistical maps
+##
+## Scope: Full EEG map
 ## ==========================================================
 
-cat("Step 2: Computing observed statistical maps...\n")
+cat("Computing full observed statistical maps...\n")
 
-# Observed p-value map
+# ----------------------------------------------------------
+# 3.1. Observed p-values
+# ----------------------------------------------------------
 
-p_Obs <- compute_map(
+p_Obs_full <- compute_map(
   data = marginal_dat,
   formula = full_model,
   term = term,
   channels = channels,
-  times = times,
+  times = times_all,
   metric = "p"
 )
 
-# Observed t-statistic map
-# Used to visualize effect direction and strength.
 
-t_Obs <- compute_map(
+# ----------------------------------------------------------
+# 3.2. Observed t-statistics
+# ----------------------------------------------------------
+
+t_Obs_full <- compute_map(
   data = marginal_dat,
   formula = full_model,
   term = term,
   channels = channels,
-  times = times,
+  times = times_all,
   metric = "t"
 )
 
-stopifnot(
-  identical(dim(p_Obs), c(nChan, nTime)),
-  identical(dim(t_Obs), c(nChan, nTime)),
-  identical(dimnames(p_Obs), dimnames(t_Obs)),
-  all(is.finite(p_Obs)),
-  all(is.finite(t_Obs)),
-  all(p_Obs >= 0 & p_Obs <= 1)
-)
 
-if (!is.null(rownames(p_Obs))) {
-
-  stopifnot(
-    identical(
-      rownames(p_Obs),
-      as.character(channels)
-    )
-  )
-}
-
-if (!is.null(colnames(p_Obs))) {
-
-  stopifnot(
-    isTRUE(
-      all.equal(
-        as.numeric(colnames(p_Obs)),
-        as.numeric(times)
-      )
-    )
-  )
-}
-
-# Column-major vectorization:
-# electrodes vary first, time varies second.
-
-P_Obs <- as.vector(p_Obs)
-T_Obs <- as.vector(t_Obs)
-
-m <- length(P_Obs)
+# ----------------------------------------------------------
+# 3.3. Vectorization
+# ----------------------------------------------------------
 
 stopifnot(
-  m == nChan * 117L,
-  length(T_Obs) == m
+  is.matrix(p_Obs_full),
+  is.matrix(t_Obs_full),
+  nrow(p_Obs_full) == nChan,
+  ncol(p_Obs_full) == nTime_full,
+  identical(dim(p_Obs_full), dim(t_Obs_full)),
+  all(is.finite(p_Obs_full)),
+  all(p_Obs_full >= 0 & p_Obs_full <= 1)
 )
 
-# Mapping from p-value vector to electrode-time coordinates
+P_Obs_full <- as.vector(p_Obs_full)
 
-point_index <- data.frame(
-  index = seq_len(m),
-  Channel = rep(channels, times = nTime),
-  Time = rep(times, each = nChan),
-  TimeIndex = rep(time_idx, each = nChan)
+T_Obs_full <- as.vector(t_Obs_full)
+
+
+# ----------------------------------------------------------
+# 3.4. Full electrode-time coordinate index
+# ----------------------------------------------------------
+
+# R vectorizes matrices column by column.
+# Electrodes vary first and time varies second.
+
+point_index_full <- data.frame(
+  FullIndex = seq_len(m_full),
+  
+  Channel = rep(channels, times = nTime_full),
+  
+  Time = rep(times_all, each = nChan),
+  
+  TimeIndex = rep(seq_len(nTime_full), each = nChan)
 )
 
 stopifnot(
-  nrow(point_index) == m,
-  identical(
-    sort(unique(point_index$TimeIndex)),
-    time_idx
-  )
+  nrow(point_index_full) == m_full,
+  length(P_Obs_full) == m_full,
+  length(T_Obs_full) == m_full
 )
-
-cat("Observed statistical maps completed.\n")
-
 
 ## ==========================================================
-## Step 3. Generate admissible permutation indices
+## 4. Generate permutation indices
+##
+## The same permutation is applied to all electrodes
+## and time points.
 ## ==========================================================
 
-cat("Step 3: Generating permutation indices...\n")
+cat("Generating permutation indices...\n")
 
 set.seed(seed)
 
-rperms <- replicate(
-  n_perm,
-  generate_perm_idx(
-    designTable,
-    block_cols = c("SubjID", "Target")
-  )
-)
+rperms <- replicate(n_perm, generate_perm_idx(designTable, block_cols = c("SubjID", "Target")))
 
-stopifnot(
-  nrow(rperms) == nObs,
-  ncol(rperms) == n_perm
-)
+stopifnot(nrow(rperms) == nObs, ncol(rperms) == n_perm)
 
-# Check that each permutation is a valid bijection
-# and preserves the subject-target blocks.
-
-block_id <- interaction(
-  designTable$SubjID,
-  designTable$Target,
-  drop = TRUE
-)
-
-for (b in seq_len(n_perm)) {
-
-  idx <- rperms[, b]
-
-  stopifnot(
-    !anyNA(idx),
-    identical(
-      sort(as.integer(idx)),
-      seq_len(nObs)
-    ),
-    all(block_id[idx] == block_id)
-  )
-}
-
-# Manifest prevents incompatible checkpoints
-# from being reused.
+## ==========================================================
+## 4.1. Checkpoint configuration
+## ==========================================================
 
 manifest <- list(
-  version = 2L,
-
+  version = 3L,
+  
   input_hash = input_hash,
-
-  full_model = deparse1(full_model),
-  null_model = deparse1(null_model),
+  
   mixed_model = deparse1(mixed_model),
-
+  
+  full_model = deparse1(full_model),
+  
+  null_model = deparse1(null_model),
+  
   term = term,
-
+  
   seed = seed,
+  
   n_perm = n_perm,
+  
   rperms = rperms,
-
+  
   channels = channels,
-  times = times,
+  
   times_all = times_all,
-  time_idx = time_idx,
-
-  P_Obs = P_Obs,
-
-  R_version =
-    as.character(getRversion()),
-
-  lme4_version =
-    as.character(packageVersion("lme4"))
+  
+  P_Obs_full = P_Obs_full,
+  
+  R_version = as.character(getRversion()),
+  
+  lme4_version = as.character(packageVersion("lme4"))
 )
 
-manifest_file <- file.path(
-  checkpoint_dir,
-  "manifest.rds"
-)
-
+manifest_file <- file.path(checkpoint_dir, "manifest.rds")
 
 write_checkpoint <- function(object, path) {
-
   tmp <- paste0(path, ".tmp")
-
-  saveRDS(
-    object,
-    tmp,
-    compress = FALSE
-  )
-
+  
+  saveRDS(object, tmp, compress = FALSE)
+  
   if (!file.rename(tmp, path)) {
     stop("Cannot save checkpoint: ", path)
   }
-
+  
   invisible(NULL)
 }
 
 if (file.exists(manifest_file)) {
-
-  if (!identical(
-    readRDS(manifest_file),
-    manifest
-  )) {
-
-    stop(
-      "Checkpoint settings differ. ",
-      "Use a new checkpoint directory."
-    )
+  old_manifest <- readRDS(manifest_file)
+  
+  if (!identical(manifest, old_manifest)) {
+    stop("Checkpoint settings have changed. ",
+         "Use a new checkpoint directory.")
   }
-
+  
 } else {
-
-  if (length(
-    list.files(
-      checkpoint_dir,
-      pattern = "^perm_[0-9]+[.]rds$"
-    )
-  ) > 0L) {
-
-    stop(
-      "Permutation checkpoints exist without ",
-      "a manifest. Use a new directory."
-    )
+  old_maps <- list.files(checkpoint_dir, pattern = "^perm_[0-9]+\\.rds$")
+  
+  if (length(old_maps) > 0L) {
+    stop("Permutation files exist without a manifest.")
   }
-
-  write_checkpoint(
-    manifest,
-    manifest_file
-  )
+  
+  write_checkpoint(manifest, manifest_file)
 }
 
-rm(manifest)
-
-gc()
-
 
 ## ==========================================================
-## Step 4. Freedman-Lane permutation p-value maps
+## 5. Freedman-Lane permutation procedure
+##
+## Scope: Full EEG map
 ## ==========================================================
 
-cat("Step 4: Preparing reduced-model residuals...\n")
+cat("Preparing reduced-model residuals...\n")
 
 null_dat <- residualO_freedmanLane(
   data = marginal_dat,
+  
   formula_null = null_model,
+  
   channel_col = "Channel",
+  
   time_col = "Time",
+  
   unit_col = "TrialID"
 )
 
@@ -711,95 +530,81 @@ rm(marginal_dat)
 
 gc()
 
-map_file <- function(b) {
 
-  file.path(
-    checkpoint_dir,
-    sprintf("perm_%05d.rds", b)
-  )
+# ----------------------------------------------------------
+# 5.1. Checkpoint functions
+# ----------------------------------------------------------
+
+map_file <- function(b) {
+  file.path(checkpoint_dir, sprintf("perm_%05d.rds", b))
 }
 
 valid_map <- function(x) {
-
   is.numeric(x) &&
     is.null(dim(x)) &&
-    length(x) == m &&
+    length(x) == m_full &&
     all(is.finite(x)) &&
     all(x >= 0 & x <= 1)
 }
 
+# ----------------------------------------------------------
+# 5.2. Generate full permutation p-value maps
+# ----------------------------------------------------------
+
 handlers("txtprogressbar")
 
-cat("Starting Freedman-Lane permutation test...\n")
+cat("Starting Freedman-Lane permutations...\n")
 
 with_progress({
-
-  progress_update <- progressor(
-    along = seq_len(n_perm)
-  )
-
+  progress_update <- progressor(along = seq_len(n_perm))
+  
   for (b in seq_len(n_perm)) {
-
     path <- map_file(b)
-
+    
     if (file.exists(path)) {
-
-      # Reuse a completed permutation map
-
       p_vec <- readRDS(path)
-
+      
       if (!valid_map(p_vec)) {
         stop("Invalid checkpoint: ", path)
       }
-
+      
     } else {
-
-      # Compute a new permutation map
-
       p_perm <- residualP_freedmanLane(
         data = null_dat,
+        
         formula_full = full_model,
+        
         term = term,
+        
         perm_idx = rperms[, b],
+        
         channel_col = "Channel",
+        
         time_col = "Time",
+        
         unit_col = "TrialID",
+        
         channels = channels,
-        times = times,
+        
+        times = times_all,
+        
         metric = "p"
       )
-
-      stopifnot(
-        identical(dim(p_perm), dim(p_Obs)),
-        identical(
-          dimnames(p_perm),
-          dimnames(p_Obs)
-        )
-      )
-
+      
+      stopifnot(identical(dim(p_perm), dim(p_Obs_full)), identical(dimnames(p_perm), dimnames(p_Obs_full)))
+      
       p_vec <- as.vector(p_perm)
-
+      
       stopifnot(valid_map(p_vec))
-
-      write_checkpoint(
-        p_vec,
-        path
-      )
-
+      
+      write_checkpoint(p_vec, path)
+      
       rm(p_perm)
     }
-
-    rm(p_vec)
-
-    if (b %% 10L == 0L) {
-      gc(verbose = FALSE)
-    }
-
+    
     progress_update()
   }
 })
-
-cat("Permutation testing completed.\n")
 
 rm(null_dat)
 
@@ -807,109 +612,173 @@ gc()
 
 
 ## ==========================================================
-## Step 5. Assemble p-value matrix for pARI
+## 5.3. Assemble the FULL p-value matrix
 ##
 ## Rows:
-##   All electrodes x 117 time points
+##   All electrodes ¡Á all time points
 ##
 ## Columns:
-##   Observed p-values + 999 permutation p-value maps
+##   Observed map + 999 permutation maps
 ## ==========================================================
 
-cat("Step 5: Assembling p-value matrix...\n")
+P_full <- matrix(NA_real_, nrow = m_full, ncol = n_perm + 1L)
+
+# First column: observed p-values
+
+P_full[, 1L] <- P_Obs_full
+
+# Remaining columns: permuted p-values
+
+for (b in seq_len(n_perm)) {
+  p_vec <- readRDS(map_file(b))
+  
+  stopifnot(valid_map(p_vec))
+  
+  P_full[, b + 1L] <- p_vec
+}
 
 stopifnot(
-  delta >= 0L,
-  delta < m,
-  alpha > 0,
-  alpha < 1
+  nrow(P_full) == m_full,
+  ncol(P_full) == n_perm + 1L,
+  all(is.finite(P_full)),
+  all(P_full >= 0 & P_full <= 1)
 )
 
-P <- matrix(
-  NA_real_,
-  nrow = m,
-  ncol = n_perm + 1L
-)
-
-# Identity transformation
-P[, 1L] <- P_Obs
-
-# Random transformations
-for (b in seq_len(n_perm)) {
-
-  p_vec <- readRDS(map_file(b))
-
-  stopifnot(valid_map(p_vec))
-
-  P[, b + 1L] <- p_vec
-}
+cat("Full p-value matrix:", nrow(P_full), "x", ncol(P_full), "\n")
 
 rm(p_vec)
 
 gc()
 
-stopifnot(
-  nrow(P) == nChan * 117L,
-  ncol(P) == n_perm + 1L,
-  all(is.finite(P)),
-  all(P >= 0 & P <= 1)
-)
-
-cat(
-  "P-value matrix:",
-  nrow(P), "x", ncol(P), "\n"
-)
-
 
 ## ==========================================================
-## Step 6. Calibrate critical vector using pARI
+## 6. Extract the calibration subset
 ##
-## Calibration is restricted to the reference family
-## of all electrodes at indices 52:168.
+## IMPORTANT:
+## The statistical models and permutations have already
+## been computed over the entire EEG map.
+##
+## Only now do we restrict the calibration family.
 ## ==========================================================
 
-cat("Step 6: Calibrating pARI critical vector...\n")
+cal_idx <- which(point_index_full$TimeIndex %in% time_idx)
+
+# ----------------------------------------------------------
+# 6.1. Extract calibration p-value matrix
+# ----------------------------------------------------------
+
+P_cal <- P_full[cal_idx, , drop = FALSE]
+
+stopifnot(nrow(P_cal) == m_cal, ncol(P_cal) == n_perm + 1L)
+
+# ----------------------------------------------------------
+# 6.2. Extract observed calibration maps
+# ----------------------------------------------------------
+
+p_Obs_cal <- p_Obs_full[, time_idx, drop = FALSE]
+
+t_Obs_cal <- t_Obs_full[, time_idx, drop = FALSE]
+
+P_Obs_cal <- P_cal[, 1L]
+
+T_Obs_cal <- as.vector(t_Obs_cal)
+
+# ----------------------------------------------------------
+# 6.3. Calibration coordinate index
+# ----------------------------------------------------------
+
+point_index_cal <- point_index_full[cal_idx, , drop = FALSE]
+
+point_index_cal$CalIndex <- seq_len(m_cal)
+
+rownames(point_index_cal) <- NULL
+
+
+# ----------------------------------------------------------
+# 6.4. Verify correspondence
+# ----------------------------------------------------------
+
+stopifnot(
+  identical(P_Obs_cal, P_Obs_full[cal_idx]),
+  
+  identical(P_Obs_cal, as.vector(p_Obs_cal)),
+  
+  identical(T_Obs_cal, T_Obs_full[cal_idx]),
+  
+  identical(point_index_cal$TimeIndex, rep(time_idx, each = nChan))
+)
+
+cat("Calibration p-value matrix:",
+    nrow(P_cal),
+    "x",
+    ncol(P_cal),
+    "\n")
+
+## ==========================================================
+## 7. pARI calibration
+##
+## Scope: All electrodes at indices 52:168
+## ==========================================================
+
+stopifnot(alpha > 0, alpha < 1, delta >= 0L, delta < m_cal)
+
+# ----------------------------------------------------------
+# 7.1. Estimate lambda
+# ----------------------------------------------------------
 
 lambda <- pARI::lambdaOpt(
-  pvalues = P,
+  pvalues = P_cal,
+  
   family = "simes",
+  
   alpha = alpha,
+  
   delta = delta,
+  
   step.down = step_down
 )
 
+
+# ----------------------------------------------------------
+# 7.2. Construct the critical vector
+# ----------------------------------------------------------
+
 cv <- pARI::criticalVector(
-  pvalues = P,
+  pvalues = P_cal,
+  
   family = "simes",
-  lambda = lambda,
+  
   alpha = alpha,
+  
+  lambda = lambda,
+  
   delta = delta
 )
 
-stopifnot(
-  length(cv) == m,
-  all(is.finite(cv)),
-  all(diff(cv) >= 0)
-)
+stopifnot(length(cv) == m_cal, all(is.finite(cv)), all(diff(cv) >= 0))
 
 cat("Calibrated lambda:", lambda, "\n")
 
+cat("Critical vector length:", length(cv), "\n")
+
 
 ## ==========================================================
-## Step 7. Simultaneous lower confidence bounds
-##         on true discovery proportions
+## 8. Simultaneous lower confidence bounds
 ## ==========================================================
 
-cat("Step 7: Calculating TDP lower bounds...\n")
 
 # ----------------------------------------------------------
-# 7.1. Package-based TDP calculation
+# 8.1. Package-based calculation
 # ----------------------------------------------------------
 
 package_tdp <- function(
+
     ix,
-    p_obs = P_Obs,
+
+    p_obs = P_Obs_cal,
+
     critical_vector = cv
+
 ) {
 
   if (length(ix) == 0L) {
@@ -930,11 +799,17 @@ package_tdp <- function(
   )
 
   d <- pARI::dI(
+
     ix = ix,
+
     cv = critical_vector,
+
     pvalues = p_obs,
+
     iterative = FALSE,
+
     approx = TRUE,
+
     ncomb = 100L
   )
 
@@ -949,21 +824,17 @@ package_tdp <- function(
 
 
 # ----------------------------------------------------------
-# 7.2. Strict-comparison TDP calculation
-#
-# d(I) = max over u of:
-#
-#   0,
-#   number of p-values in I strictly below cv[u]
-#   minus u plus 1
-#
-# This avoids constructing a large comparison matrix.
+# 8.2. Strict-comparison calculation
 # ----------------------------------------------------------
 
 strict_tdp <- function(
+
     ix,
-    p_obs = P_Obs,
+
+    p_obs = P_Obs_cal,
+
     critical_vector = cv
+
 ) {
 
   if (length(ix) == 0L) {
@@ -990,11 +861,12 @@ strict_tdp <- function(
 
   sorted_p <- sort(p_obs[ix])
 
-  # Strict comparison: p < cv[u]
-
   counts <- findInterval(
+
     critical_vector[u],
+
     sorted_p,
+
     left.open = TRUE
   )
 
@@ -1012,10 +884,10 @@ strict_tdp <- function(
 
 
 # ----------------------------------------------------------
-# 7.3. Whole reference family
+# 8.3. Entire calibration family
 # ----------------------------------------------------------
 
-selected_indices <- seq_len(m)
+selected_indices <- seq_len(m_cal)
 
 package_result <- package_tdp(
   selected_indices
@@ -1025,26 +897,9 @@ strict_result <- strict_tdp(
   selected_indices
 )
 
-d <- package_result$d
-TDP <- package_result$TDP
+print(package_result)
 
-cat(
-  sprintf(
-    "Package TDP lower bound: %.4f (%d/%d)\n",
-    TDP,
-    as.integer(d),
-    m
-  )
-)
-
-cat(
-  sprintf(
-    "Strict TDP lower bound: %.4f (%d/%d)\n",
-    strict_result$TDP,
-    as.integer(strict_result$d),
-    m
-  )
-)
+print(strict_result)
 
 if (!isTRUE(
   all.equal(
@@ -1054,99 +909,165 @@ if (!isTRUE(
 )) {
 
   warning(
-    "Package and strict-comparison bounds differ. ",
-    "Inspect package conventions before reporting."
+    "Package and strict-comparison bounds differ."
   )
 }
 
 
 # ----------------------------------------------------------
-# 7.4. Singleton discoveries
-#
-# For a singleton I = {i}, the strict TDP lower
-# bound equals 1 if p_i < cv[1], and 0 otherwise.
+# 8.4. Singleton inference
 # ----------------------------------------------------------
 
 singleton_discovery <- as.integer(
-  P_Obs < cv[1L]
+  P_Obs_cal < cv[1L]
 )
 
 singleton_map <- matrix(
+
   singleton_discovery,
+
   nrow = nChan,
-  ncol = nTime,
-  dimnames = list(channels, times)
+
+  ncol = nTime_cal,
+
+  dimnames = list(
+    channels,
+    times_cal
+  )
 )
 
 cat(
-  "Number of individually established discoveries:",
-  sum(singleton_discovery), "\n"
+  "Number of singleton discoveries:",
+  sum(singleton_discovery),
+  "\n"
+)
+
+
+# ----------------------------------------------------------
+# 8.5. Display discoveries on the full EEG grid
+#
+# Locations outside the calibration family receive NA.
+# ----------------------------------------------------------
+
+singleton_full <- rep(
+  NA_integer_,
+  m_full
+)
+
+singleton_full[cal_idx] <- singleton_discovery
+
+singleton_map_full <- matrix(
+
+  singleton_full,
+
+  nrow = nChan,
+
+  ncol = nTime_full,
+
+  dimnames = list(
+    channels,
+    times_all
+  )
 )
 
 
 ## ==========================================================
-## Step 8. Save statistical results
+## 9. Save statistical results
 ## ==========================================================
 
 Results <- list(
 
-  # Observed statistical maps
+  # Full-scope statistical results
 
-  p_Obs = p_Obs,
-  t_Obs = t_Obs,
+  P_full = P_full,
 
-  P_Obs = P_Obs,
-  T_Obs = T_Obs,
+  p_Obs_full = p_Obs_full,
 
-  # Observed and permutation p-values
+  t_Obs_full = t_Obs_full,
 
-  P = P,
+  P_Obs_full = P_Obs_full,
+
+  T_Obs_full = T_Obs_full,
+
+  point_index_full = point_index_full,
+
+  times_all = times_all,
+
+  nTime_full = nTime_full,
+
+  m_full = m_full,
+
+
+  # Calibration subset
+
+  P_cal = P_cal,
+
+  p_Obs_cal = p_Obs_cal,
+
+  t_Obs_cal = t_Obs_cal,
+
+  P_Obs_cal = P_Obs_cal,
+
+  T_Obs_cal = T_Obs_cal,
+
+  point_index_cal = point_index_cal,
+
+  cal_idx = cal_idx,
+
+  time_idx = time_idx,
+
+  times_cal = times_cal,
+
+  nTime_cal = nTime_cal,
+
+  m_cal = m_cal,
+
 
   # pARI calibration
 
-  cv = cv,
   lambda = lambda,
 
-  # Whole-family inference
-
-  selected_indices = selected_indices,
-  d = d,
-  TDP = TDP,
-
-  package_result = package_result,
-  strict_result = strict_result,
-
-  # Singleton inference
-
-  singleton_discovery = singleton_discovery,
-  singleton_map = singleton_map,
-
-  # Reference family
-
-  point_index = point_index,
-  channels = channels,
-  times = times,
-  times_all = times_all,
-  time_idx = time_idx,
-
-  nChan = nChan,
-  nTime = nTime,
-  m = m,
-
-  reference_family =
-    "All electrodes at time-point indices 52:168",
-
-  # Analysis settings
+  cv = cv,
 
   alpha = alpha,
+
   delta = delta,
+
   step_down = step_down,
-  n_perm = n_perm,
-  seed = seed,
+
+
+  # Inference
+
+  package_result = package_result,
+
+  strict_result = strict_result,
+
+  singleton_discovery = singleton_discovery,
+
+  singleton_map = singleton_map,
+
+  singleton_map_full = singleton_map_full,
+
+
+  # Experimental design
+
+  channels = channels,
+
+  nChan = nChan,
+
+  nObs = nObs,
+
+  nSubj = nSubj,
+
+  nTarget = nTarget,
+
+  unit_counts = unit_counts,
 
   permutation_indices = rperms,
 
-  unit_counts = unit_counts,
+  n_perm = n_perm,
+
+  seed = seed,
 
   trial_keys = designTable %>%
     select(
@@ -1156,557 +1077,383 @@ Results <- list(
       Marker3
     ),
 
+
+  # Statistical models
+
   mixed_model = deparse1(mixed_model),
+
   full_model = deparse1(full_model),
+
   null_model = deparse1(null_model),
-  local_model = deparse1(local_model),
 
-  test = "Classifier Congruent versus Incongruent",
+  term = term,
 
-  marginalization =
-    "Estimated subject and target random intercepts removed",
-
-  permutation =
-    "Freedman-Lane residual permutation within subject-target pairs",
+  input_hash = input_hash,
 
   package_version =
     as.character(packageVersion("pARI")),
 
+  estimation_scope =
+    "All electrodes and all recorded time points",
+
+  calibration_scope =
+    "All electrodes at indices 52:168",
+
+  inference_scope =
+    "Subsets of the calibration family",
+
   inference_note =
-    paste(
-      "Approximate transformation validity;",
-      "package and strict bounds stored separately."
-    )
+    "Approximate Freedman-Lane transformation validity"
 )
 
 save(
+
   Results,
-  times,
-  times_all,
-  time_idx,
-  nChan,
-  nTime,
-  channels,
+
   file = result_file,
+
   compress = FALSE
 )
 
 cat(
-  "Statistical results saved to:",
-  result_file, "\n"
+  "Results saved to:",
+  result_file,
+  "\n"
 )
 
 
 ## ==========================================================
-## Step 9. Visualization of pARI results
-##
-## This section can be run independently after
-## loading the saved Results object.
+## 10. Visualization
 ## ==========================================================
 
-cat("Step 9: Visualizing pARI results...\n")
-
-# Uncomment to run visualization independently:
-#
-# load("../Results/09_pARI_fully_crossed_52_168.RData")
-
-P_Obs <- Results$P[, 1L]
-T_Obs <- Results$T_Obs
-cv <- Results$cv
-
-point_index <- Results$point_index
-
-channels <- Results$channels
-times <- Results$times
-time_idx <- Results$time_idx
-
-nChan <- Results$nChan
-nTime <- Results$nTime
-m <- Results$m
-
-alpha <- Results$alpha
-
-half_width <- 5L
-
-stopifnot(
-  identical(time_idx, 52:168),
-  nrow(point_index) == length(P_Obs),
-  length(cv) == length(P_Obs),
-  m == nChan * 117L,
-  all(point_index$TimeIndex %in% time_idx)
-)
-
-figure_dir <- "../Results/09_pARI_figures_52_168"
-
-dir.create(
-  figure_dir,
-  recursive = TRUE,
-  showWarnings = FALSE
-)
-
 
 # ----------------------------------------------------------
-# 9.0. Reusable visualization functions
+# 10.1. Full observed statistical maps
 # ----------------------------------------------------------
 
-get_tdp <- function(ix) {
-
-  if (length(ix) == 0L) {
-    return(NA_real_)
-  }
-
-  stopifnot(
-    !anyNA(ix),
-    !anyDuplicated(ix),
-    all(ix %in% seq_along(P_Obs))
-  )
-
-  s <- length(ix)
-
-  u <- seq_len(s)
-
-  counts <- findInterval(
-    cv[u],
-    sort(P_Obs[ix]),
-    left.open = TRUE
-  )
-
-  d <- max(
-    0,
-    counts - u + 1L
-  )
-
-  d / s
-}
-
-
-save_figure <- function(
-    plot,
-    filename,
-    width = 9,
-    height = 6
-) {
-
-  ggsave(
-    filename = file.path(
-      figure_dir,
-      filename
-    ),
-    plot = plot,
-    width = width,
-    height = height,
-    units = "in",
-    dpi = 300,
-    bg = "white"
-  )
-}
-
-
-theme_eeg <- function() {
-
-  theme_classic(base_size = 12) +
-
-    theme(
-      plot.title = element_text(
-        face = "bold"
-      ),
-
-      axis.text.y = element_text(
-        size = 8
-      ),
-
-      legend.position = "right",
-
-      panel.grid = element_blank()
-    )
-}
-
-
-time_scale <- function() {
-
-  scale_x_continuous(
-    limits = c(
-      min(time_idx) - 0.5,
-      max(time_idx) + 0.5
-    ),
-    breaks = c(
-      52, 80, 110, 140, 168
-    ),
-    expand = c(0, 0)
-  )
-}
-
-
-tdp_scale <- function() {
-
-  scale_fill_viridis_c(
-    limits = c(0, 1),
-    breaks = seq(0, 1, 0.25),
-    labels = scales::label_percent(),
-    name = "TDP lower\nbound"
-  )
-}
-
-
-plot_dat <- point_index %>%
+plot_full <- point_index_full %>%
   mutate(
 
     Channel = factor(
       Channel,
-      levels = rev(channels)
+      levels = channels
     ),
 
-    p = P_Obs,
+    p = P_Obs_full,
 
-    t = T_Obs,
+    t = T_Obs_full,
 
     log_p = -log10(
-      pmax(
-        p,
-        .Machine$double.xmin
-      )
+      pmax(p, .Machine$double.xmin)
     ),
 
-    Singleton = factor(
-      as.integer(p < cv[1L]),
-      levels = c(0, 1),
-      labels = c(
-        "Not established",
-        "Established"
-      )
-    )
+    Calibration = TimeIndex %in% time_idx,
+
+    Discovery = singleton_full
   )
 
 
-## ==========================================================
-## Figure 1. Observed t-statistic map
-## ==========================================================
-
-t_lim <- max(abs(plot_dat$t))
-
-if (t_lim == 0) {
-  t_lim <- 1
-}
+# ----------------------------------------------------------
+# Figure 1. Full observed t-statistic map
+# ----------------------------------------------------------
 
 fig_t <- ggplot(
-  plot_dat,
+
+  plot_full,
+
   aes(
     x = TimeIndex,
     y = Channel,
     fill = t
   )
+
 ) +
 
-  geom_tile() +
+  geom_raster() +
+
+  geom_vline(
+    xintercept = c(
+      min(time_idx) - 0.5,
+      max(time_idx) + 0.5
+    ),
+    linetype = "dashed",
+    linewidth = 0.6
+  ) +
 
   scale_fill_gradient2(
     low = "#2166AC",
     mid = "white",
     high = "#B2182B",
-    midpoint = 0,
-    limits = c(-t_lim, t_lim),
-    name = "t-statistic"
+    midpoint = 0
   ) +
-
-  time_scale() +
 
   labs(
-    title = "Observed t-statistic map",
-    subtitle = "Classifier Congruent versus Incongruent",
+    title = "Observed t-statistics",
+    subtitle = "Dashed lines indicate the calibration window",
     x = "Time-point index",
-    y = "Electrode"
+    y = "Electrode",
+    fill = "t"
   ) +
 
-  theme_eeg()
+  theme_minimal()
 
 print(fig_t)
 
-save_figure(
+ggsave(
+  file.path(figure_dir, "01_full_t_map.png"),
   fig_t,
-  "01_observed_t.png"
+  width = 10,
+  height = 7,
+  dpi = 300
 )
 
 
-## ==========================================================
-## Figure 2. Observed p-value map
-##
-## Descriptive, unadjusted statistical evidence.
-## ==========================================================
+# ----------------------------------------------------------
+# Figure 2. Full observed p-value map
+# ----------------------------------------------------------
 
 fig_p <- ggplot(
-  plot_dat,
+
+  plot_full,
+
   aes(
     x = TimeIndex,
     y = Channel,
     fill = log_p
   )
+
 ) +
 
-  geom_tile() +
+  geom_raster() +
 
-  scale_fill_viridis_c(
-    name = expression(-log[10](p))
+  geom_vline(
+    xintercept = c(
+      min(time_idx) - 0.5,
+      max(time_idx) + 0.5
+    ),
+    linetype = "dashed",
+    colour = "red"
   ) +
 
-  time_scale() +
+  scale_fill_viridis_c() +
 
   labs(
-    title = "Observed p-value map",
-    subtitle = "Unadjusted p-values",
+    title = "Unadjusted p-values",
+    subtitle = "Full EEG map",
     x = "Time-point index",
-    y = "Electrode"
+    y = "Electrode",
+    fill = expression(-log[10](p))
   ) +
 
-  theme_eeg()
+  theme_minimal()
 
 print(fig_p)
 
-save_figure(
+ggsave(
+  file.path(figure_dir, "02_full_p_map.png"),
   fig_p,
-  "02_observed_p.png"
+  width = 10,
+  height = 7,
+  dpi = 300
 )
 
 
-## ==========================================================
-## Figure 3. Singleton pARI discovery map
-##
-## Only shows individually established discoveries.
-## ==========================================================
+# ----------------------------------------------------------
+# Figure 3. Singleton discoveries
+# ----------------------------------------------------------
 
 fig_singleton <- ggplot(
-  plot_dat,
+
+  plot_full,
+
   aes(
     x = TimeIndex,
     y = Channel,
-    fill = Singleton
+    fill = factor(Discovery)
   )
+
 ) +
 
-  geom_tile() +
+  geom_raster() +
 
   scale_fill_manual(
-    values = c(
-      "Not established" = "grey95",
-      "Established" = "#B2182B"
-    ),
-    drop = FALSE,
-    name = "Singleton\ninference"
-  ) +
 
-  time_scale() +
+    values = c(
+      "0" = "white",
+      "1" = "#B2182B"
+    ),
+
+    na.value = "grey80"
+  ) +
 
   labs(
-    title = "pARI singleton discovery map",
-    subtitle = paste0(
-      "Simultaneous confidence level: ",
-      100 * (1 - alpha),
-      "%"
-    ),
+    title = "pARI singleton discoveries",
+    subtitle = "Grey indicates locations outside the calibration family",
     x = "Time-point index",
-    y = "Electrode"
+    y = "Electrode",
+    fill = "Discovery"
   ) +
 
-  theme_eeg()
+  theme_minimal()
 
 print(fig_singleton)
 
-save_figure(
+ggsave(
+  file.path(figure_dir, "03_singleton_map.png"),
   fig_singleton,
-  "03_singleton.png"
+  width = 10,
+  height = 7,
+  dpi = 300
 )
 
 
 ## ==========================================================
-## Figure 4. Observed t-map with singleton discoveries
+## 11. Moving-window TDP inference
+##
+## Scope: Calibration family only
 ## ==========================================================
 
-fig_t_singleton <- fig_t +
+get_tdp <- function(ix) {
 
-  geom_point(
-    data = subset(
-      plot_dat,
-      Singleton == "Established"
-    ),
-    aes(
-      x = TimeIndex,
-      y = Channel
-    ),
-    inherit.aes = FALSE,
-    shape = 16,
-    size = 0.6,
-    colour = "black"
-  ) +
-
-  labs(
-    title = "Observed t-statistics and pARI discoveries",
-    subtitle = paste(
-      "Black dots indicate individually",
-      "established discoveries"
-    )
-  )
-
-print(fig_t_singleton)
-
-save_figure(
-  fig_t_singleton,
-  "04_t_with_singleton.png"
-)
+  strict_tdp(ix)$TDP
+}
 
 
-## ==========================================================
-## Figure 5. Electrode-time moving-window TDP map
-##
-## For electrode c and time index t:
-##
-## I(c,t) = {(c,u): |u-t| <= half_width}
-##
-## Windows are truncated at indices 52 and 168.
-## ==========================================================
+# ----------------------------------------------------------
+# 11.1. Electrode-specific moving windows
+# ----------------------------------------------------------
 
-cat("Calculating electrode-time TDP map...\n")
-
-tdp_dat <- point_index
+tdp_dat <- point_index_cal
 
 tdp_dat$TDP <- NA_real_
-tdp_dat$RegionSize <- NA_integer_
-
-# Precompute row indices for each electrode
 
 channel_indices <- split(
-  seq_len(m),
-  point_index$Channel
+
+  seq_len(m_cal),
+
+  point_index_cal$Channel
 )
 
-handlers("txtprogressbar")
+for (k in seq_len(m_cal)) {
 
-with_progress({
-
-  progress_update <- progressor(
-    along = seq_len(m)
+  ch <- as.character(
+    point_index_cal$Channel[k]
   )
 
-  for (k in seq_len(m)) {
+  t <- point_index_cal$TimeIndex[k]
 
-    ch <- as.character(
-      point_index$Channel[k]
-    )
+  candidates <- channel_indices[[ch]]
 
-    t <- point_index$TimeIndex[k]
+  ix <- candidates[
 
-    candidates <- channel_indices[[ch]]
+    abs(
+      point_index_cal$TimeIndex[candidates] - t
+    ) <= half_width
+  ]
 
-    ix <- candidates[
-      abs(
-        point_index$TimeIndex[candidates] - t
-      ) <= half_width
-    ]
+  tdp_dat$TDP[k] <- get_tdp(ix)
+}
 
-    tdp_dat$TDP[k] <- get_tdp(ix)
 
-    tdp_dat$RegionSize[k] <- length(ix)
+# ----------------------------------------------------------
+# Figure 4. Regional TDP
+# ----------------------------------------------------------
 
-    progress_update()
-  }
-})
-
-tdp_dat <- tdp_dat %>%
-  mutate(
-
-    Channel = factor(
-      Channel,
-      levels = rev(channels)
-    ),
-
-    TrueDiscoveries = as.integer(
-      round(TDP * RegionSize)
-    )
-  )
+tdp_dat$Channel <- factor(
+  tdp_dat$Channel,
+  levels = channels
+)
 
 fig_regional <- ggplot(
+
   tdp_dat,
+
   aes(
     x = TimeIndex,
     y = Channel,
     fill = TDP
   )
+
 ) +
 
-  geom_tile() +
+  geom_raster() +
 
-  tdp_scale() +
-
-  time_scale() +
-
-  labs(
-    title = "Electrode-time regional TDP map",
-    subtitle = paste0(
-      2L * half_width + 1L,
-      "-sample moving window; truncated at boundaries"
-    ),
-    x = "Time-point index",
-    y = "Electrode"
+  scale_fill_viridis_c(
+    limits = c(0, 1)
   ) +
 
-  theme_eeg()
+  labs(
+    title = "Regional TDP lower bounds",
+    x = "Time-point index",
+    y = "Electrode",
+    fill = "TDP"
+  ) +
+
+  theme_minimal()
 
 print(fig_regional)
 
-save_figure(
+ggsave(
+  file.path(figure_dir, "04_regional_TDP.png"),
   fig_regional,
-  "05_regional_TDP.png"
+  width = 10,
+  height = 7,
+  dpi = 300
 )
 
 
-## ==========================================================
-## Figure 6. Temporal TDP profile across all electrodes
-##
-## Each window includes every electrode.
-## ==========================================================
-
-cat("Calculating temporal TDP profile...\n")
+# ----------------------------------------------------------
+# 11.2. Moving windows across all electrodes
+# ----------------------------------------------------------
 
 temporal_tdp <- data.frame(
+
   TimeIndex = time_idx,
-  Time = times,
+
+  Time = times_cal,
+
   TDP = NA_real_,
-  RegionSize = NA_integer_,
-  TrueDiscoveries = NA_integer_
+
+  Discoveries = NA_real_,
+
+  Size = NA_integer_
 )
 
-for (k in seq_len(nrow(temporal_tdp))) {
+for (k in seq_along(time_idx)) {
 
-  t <- temporal_tdp$TimeIndex[k]
+  t <- time_idx[k]
 
   ix <- which(
+
     abs(
-      point_index$TimeIndex - t
+      point_index_cal$TimeIndex - t
     ) <= half_width
   )
 
-  temporal_tdp$TDP[k] <- get_tdp(ix)
+  out <- strict_tdp(ix)
 
-  temporal_tdp$RegionSize[k] <- length(ix)
+  temporal_tdp$TDP[k] <- out$TDP
 
-  temporal_tdp$TrueDiscoveries[k] <-
-    as.integer(
-      round(
-        temporal_tdp$TDP[k] * length(ix)
-      )
-    )
+  temporal_tdp$Discoveries[k] <- out$d
+
+  temporal_tdp$Size[k] <- out$size
 }
 
+
+# ----------------------------------------------------------
+# Figure 5. Temporal TDP
+# ----------------------------------------------------------
+
 fig_temporal <- ggplot(
+
   temporal_tdp,
+
   aes(
     x = TimeIndex,
     y = TDP
   )
-) +
 
-  geom_area(
-    fill = "#21918C",
-    alpha = 0.25
-  ) +
+) +
 
   geom_line(
     colour = "#2166AC",
@@ -1714,457 +1461,292 @@ fig_temporal <- ggplot(
   ) +
 
   scale_y_continuous(
-    limits = c(0, 1),
-    breaks = seq(0, 1, 0.25),
-    labels = scales::label_percent()
+    limits = c(0, 1)
   ) +
-
-  time_scale() +
 
   labs(
-    title = "Temporal profile of true discoveries",
-    subtitle = paste0(
-      "All electrodes; ",
-      2L * half_width + 1L,
-      "-sample moving window"
-    ),
+    title = "Temporal TDP lower bounds",
     x = "Time-point index",
-    y = "TDP lower confidence bound"
+    y = "TDP lower bound"
   ) +
 
-  theme_eeg()
+  theme_minimal()
 
 print(fig_temporal)
 
-save_figure(fig_temporal,
-            "06_temporal_TDP.png",
-            width = 8,
-            height = 4.5)
-
-
-## ==========================================================
-## Figure 7. Electrode-specific TDP across time intervals
-##
-## Divide the reference family into three intervals.
-##
-## These intervals are illustrative and can be changed
-## without repeating the permutation test.
-## ==========================================================
-
-windows <- data.frame(
-  Window = c("52-90", "91-129", "130-168"), 
-  Start = c(52L, 91L, 130L), 
-
-  End = c(90L, 129L, 168L)
+ggsave(
+  file.path(figure_dir, "05_temporal_TDP.png"),
+  fig_temporal,
+  width = 9,
+  height = 4.5,
+  dpi = 300
 )
 
-stopifnot(
-  all(windows$Start >= min(time_idx)),
-  all(windows$End <= max(time_idx)),
-  all(windows$Start <= windows$End)
-)
-
-topo_dat <- expand.grid(
-  Channel = channels,
-  Window = windows$Window,
-  stringsAsFactors = FALSE
-)
-
-topo_dat$TDP <- NA_real_
-topo_dat$RegionSize <- NA_integer_
-
-for (k in seq_len(nrow(topo_dat))) {
-
-  ch <- topo_dat$Channel[k]
-
-  w <- match(topo_dat$Window[k], windows$Window)
-  
-  ix <- which(
-    point_index$Channel == ch &
-      
-      point_index$TimeIndex >=
-      windows$Start[w] &
-      
-      point_index$TimeIndex <=
-      windows$End[w]
-  )
-
-  topo_dat$TDP[k] <- get_tdp(ix)
-
-  topo_dat$RegionSize[k] <- length(ix)
-}
-
-topo_dat <- topo_dat %>%
-  mutate(
-    Channel = factor(Channel, levels = rev(channels)),
-    Window = factor(Window, levels = windows$Window),
-    TrueDiscoveries = as.integer(round(TDP * RegionSize))
-  )
-
-fig_interval <- ggplot(topo_dat, aes(x = Window, y = Channel, fill = TDP)) +
-
-  geom_tile(colour = "white", linewidth = 0.2) +
-
-  tdp_scale() +
-
-  labs(
-    title = "Electrode-specific regional TDP",
-    subtitle = "Three temporal intervals",
-    x = "Time-point index interval",
-    y = "Electrode"
-  ) +
-
-  theme_eeg()
-
-print(fig_interval)
-
-save_figure(fig_interval,
-            "07_interval_TDP.png",
-            width = 6,
-            height = 7)
-
 
 ## ==========================================================
-## Figure 8. Scalp distribution of regional TDP
-##
-## Optional:
-## Supply actual normalized electrode coordinates.
-##
-## Required columns:
-##   Channel, x, y
-##
-## Coordinates must use a unit-radius head projection,
-## with the nose pointing towards positive y.
-##
-## No interpolation of inferential bounds is performed.
+## 12. Selection-size analysis
 ## ==========================================================
 
-fig_topo <- NULL
+ordered_ix <- order(P_Obs_cal)
 
-if (!is.null(electrode_coord_file) &&
-    file.exists(electrode_coord_file)) {
-  electrode_coords <- read.csv(electrode_coord_file)
+selection_sizes <- unique(
 
-  stopifnot(
-    all(c("Channel", "x", "y") %in%
-          names(electrode_coords)),!anyDuplicated(electrode_coords$Channel),
-    all(is.finite(electrode_coords$x)),
-    all(is.finite(electrode_coords$y)),
-    all(channels %in% electrode_coords$Channel)
-  )
+  round(
 
-  scalp_dat <- topo_dat %>%
-    mutate(Channel = as.character(Channel)) %>%
-    left_join(electrode_coords, by = "Channel")
-
-  stopifnot(!anyNA(scalp_dat[c("x", "y")]),
-            all(scalp_dat$x^2 + scalp_dat$y^2 <=
-                  1 + 1e-6))
-
-  theta <- seq(0, 2 * pi, length.out = 361)
-
-  head_outline <- data.frame(x = cos(theta), y = sin(theta))
-
-  nose <- data.frame(x = c(-0.12, 0, 0.12), y = c(sqrt(1 - 0.12^2), 1.15, sqrt(1 - 0.12^2)))
-
-  fig_topo <- ggplot(scalp_dat, aes(x = x, y = y)) +
-    
-    geom_path(
-      data = head_outline,
-      aes(x = x, y = y),
-      inherit.aes = FALSE,
-      linewidth = 0.7
-    ) +
-
-    geom_path(
-      data = nose,
-      aes(x = x, y = y),
-      inherit.aes = FALSE,
-      linewidth = 0.7
-    ) +
-    
-    geom_point(
-      aes(fill = TDP),
-      shape = 21,
-      size = 4.5,
-      colour = "black",
-      stroke = 0.3
-    ) +
-
-    geom_text(aes(label = Channel), size = 2, nudge_y = 0.055) +
-
-    facet_wrap(~ Window, nrow = 1) +
-    
-    tdp_scale() +
-
-    coord_equal(xlim = c(-1.15, 1.15), ylim = c(-1.15, 1.2)) +
-
-    labs(
-      title = "Scalp distribution of regional TDP",
-      subtitle = paste("Electrode-specific lower bounds;", "no spatial interpolation")
-    ) +
-    
-    theme_void(base_size = 12) +
-
-    theme(
-      plot.title = element_text(face = "bold"),
-      legend.position = "bottom",
-      strip.text = element_text(face = "bold")
+    seq(
+      from = 1,
+      to = m_cal,
+      length.out = min(200L, m_cal)
     )
-  
-  print(fig_topo)
-
-  save_figure(fig_topo,
-              "08_scalp_TDP.png",
-              width = 10,
-              height = 4)
-  
-} else {
-
-  message("Scalp visualization skipped: ",
-          "electrode coordinates not supplied.")
-}
-
-
-## ==========================================================
-## Figure 9. TDP as a function of selection size
-##
-## Rank hypotheses according to their observed p-values.
-##
-## I_k = indices of the k smallest observed p-values.
-##
-## Post-hoc selection is permitted under the simultaneous
-## inference guarantee, subject to valid calibration.
-## ==========================================================
-
-cat("Calculating TDP-selection-size curve...\n")
-
-ordered_ix <- order(P_Obs)
-
-region_sizes <- sort(unique(c(1L, as.integer(round(
-  seq(1, m, length.out = min(300L, m))
-)), m)))
+  )
+)
 
 size_dat <- data.frame(
-  Size = region_sizes,
-  TDP = NA_real_,
-  TrueDiscoveries = NA_integer_,
-  FDP_upper = NA_real_
+
+  Size = selection_sizes,
+
+  Discoveries = NA_real_,
+
+  TDP = NA_real_
 )
 
-for (k in seq_len(nrow(size_dat))) {
-  s <- size_dat$Size[k]
-  
+for (k in seq_along(selection_sizes)) {
+
+  s <- selection_sizes[k]
+
   ix <- ordered_ix[seq_len(s)]
-  
-  size_dat$TDP[k] <- get_tdp(ix)
-  
-  size_dat$TrueDiscoveries[k] <-
-    as.integer(round(s * size_dat$TDP[k]))
-  
-  size_dat$FDP_upper[k] <-
-    1 - size_dat$TDP[k]
+
+  out <- strict_tdp(ix)
+
+  size_dat$Discoveries[k] <- out$d
+
+  size_dat$TDP[k] <- out$TDP
 }
 
-fig_size <- ggplot(size_dat, aes(x = Size, y = TDP)) +
-  
-  geom_line(linewidth = 0.9, colour = "#2166AC") +
-  
-  scale_y_continuous(
-    limits = c(0, 1),
-    breaks = seq(0, 1, 0.25),
-    labels = scales::label_percent()
-  ) +
-  
-  scale_x_continuous(labels = scales::label_comma()) +
-  
-  labs(
-    title = "TDP as a function of selection size",
-    subtitle = "Nested sets ranked by observed p-values",
-    x = "Number of selected hypotheses",
-    y = "TDP lower confidence bound"
-  ) +
-  
-  theme_eeg(
+
+# ----------------------------------------------------------
+# Figure 6. Selection size and TDP
+# ----------------------------------------------------------
+
+fig_size <- ggplot(
+
+  size_dat,
+
+  aes(
+    x = Size,
+    y = TDP
   )
+
+) +
+
+  geom_line(
+    colour = "#2166AC",
+    linewidth = 0.9
+  ) +
+
+  scale_y_continuous(
+    limits = c(0, 1)
+  ) +
+
+  labs(
+    title = "Selection size and TDP",
+    x = "Number of selected hypotheses",
+    y = "TDP lower bound"
+  ) +
+
+  theme_minimal()
 
 print(fig_size)
 
-save_figure(fig_size,
-            "09_selection_size_TDP.png",
-            width = 8,
-            height = 4.5)
-
-
-## ==========================================================
-## Figure 10. Number of established true discoveries
-##            as a function of selection size
-## ==========================================================
-
-
-fig_discoveries <- ggplot(size_dat, aes(x = Size, y = TrueDiscoveries)) +
-  
-  geom_abline(
-    intercept = 0,
-    slope = 1,
-    linetype = "dashed",
-    colour = "grey60"
-  ) +
-  
-  geom_line(linewidth = 0.9, colour = "#2166AC") +
-  
-  scale_x_continuous(labels = scales::label_comma()) +
-  
-  scale_y_continuous(labels = scales::label_comma()) +
-  
-  labs(
-    title = "Lower bound on true discoveries",
-    subtitle = "Nested sets ranked by observed p-values",
-    x = "Number of selected hypotheses",
-    y = "Lower bound on number of true discoveries"
-  ) +
-  
-  theme_eeg()
-
-print(fig_discoveries)
-
-save_figure(
-  fig_discoveries,
-  "10_selection_size_discoveries.png",
+ggsave(
+  file.path(figure_dir, "06_selection_TDP.png"),
+  fig_size,
   width = 8,
-  height = 4.5
+  height = 4.5,
+  dpi = 300
 )
 
 
 ## ==========================================================
-## Figure 11. Calibrated critical vector
-##
-## Compare the pARI critical vector with the observed
-## ordered p-values and the ordinary Simes thresholds.
+## 13. Visualize the calibrated critical vector
 ## ==========================================================
 
 critical_dat <- data.frame(
-  Rank = seq_len(m),
-  
-  Observed = sort(P_Obs),
-  
+
+  Rank = seq_len(m_cal),
+
+  Observed = sort(P_Obs_cal),
+
   pARI = cv,
-  
-  Simes = alpha * seq_len(m) / m
+
+  Simes = alpha * seq_len(m_cal) / m_cal
+
 ) %>%
+
   pivot_longer(
+
     cols = c(Observed, pARI, Simes),
+
     names_to = "Curve",
+
     values_to = "Value"
   )
 
-fig_critical <- ggplot(critical_dat,
-                       aes(
-                         x = Rank,
-                         y = Value,
-                         colour = Curve,
-                         linetype = Curve
-                       )) +
-  
+
+# ----------------------------------------------------------
+# Figure 7. Critical vector
+# ----------------------------------------------------------
+
+fig_critical <- ggplot(
+
+  critical_dat,
+
+  aes(
+    x = Rank,
+    y = Value,
+    colour = Curve,
+    linetype = Curve
+  )
+
+) +
+
   geom_line(linewidth = 0.8) +
-  
-  scale_colour_manual(values = c(
-    "Observed" = "black",
-    "pARI" = "#B2182B",
-    "Simes" = "#2166AC"
-  )) +
-  
-  scale_linetype_manual(values = c(
-    "Observed" = "solid",
-    "pARI" = "solid",
-    "Simes" = "dashed"
-  )) +
-  
+
+  scale_colour_manual(
+
+    values = c(
+
+      "Observed" = "black",
+
+      "pARI" = "#B2182B",
+
+      "Simes" = "#2166AC"
+    )
+  ) +
+
+  scale_linetype_manual(
+
+    values = c(
+
+      "Observed" = "solid",
+
+      "pARI" = "solid",
+
+      "Simes" = "dashed"
+    )
+  ) +
+
   labs(
+
     title = "Calibrated pARI critical vector",
-    subtitle = paste0("Lambda = ", signif(Results$lambda, 4)),
+
+    subtitle = paste0(
+      "Lambda = ",
+      signif(lambda, 4)
+    ),
+
     x = "Rank",
+
     y = "p-value / critical threshold",
+
     colour = NULL,
+
     linetype = NULL
   ) +
-  
-  theme_eeg()
+
+  theme_minimal()
 
 print(fig_critical)
 
-save_figure(fig_critical,
-            "11_critical_vector.png",
-            width = 8,
-            height = 4.5)
+ggsave(
+  file.path(figure_dir, "07_critical_vector.png"),
+  fig_critical,
+  width = 8,
+  height = 4.5,
+  dpi = 300
+)
 
 
 ## ==========================================================
-## Step 10. Post-hoc region inference
+## 14. Post-hoc regional inference
 ##
-## Any nonempty subset of the calibrated reference family
-## can be selected without recalibrating pARI.
+## Any subset within the calibrated reference family
+## can be evaluated using the same critical vector.
 ## ==========================================================
 
 region_inference <- function(
+
     selected_channels = channels,
+
     start_idx = min(time_idx),
+
     end_idx = max(time_idx)
+
 ) {
 
   stopifnot(
+
     length(selected_channels) > 0L,
+
     all(selected_channels %in% channels),
+
     start_idx %in% time_idx,
+
     end_idx %in% time_idx,
+
     start_idx <= end_idx
   )
 
   ix <- which(
-    point_index$Channel %in%
+
+    point_index_cal$Channel %in%
       selected_channels &
-      
-      point_index$TimeIndex >=
-      start_idx &
-      
-      point_index$TimeIndex <=
-      end_idx
+
+    point_index_cal$TimeIndex >= start_idx &
+
+    point_index_cal$TimeIndex <= end_idx
   )
 
   stopifnot(length(ix) > 0L)
 
-  s <- length(ix)
+  out <- strict_tdp(ix)
 
-  u <- seq_len(s)
-
-  counts <- findInterval(cv[u], sort(P_Obs[ix]), left.open = TRUE)
-
-  d <- max(0, counts - u + 1L)
-  
   data.frame(
+
     StartIndex = start_idx,
+
     EndIndex = end_idx,
-    StartTime = times[match(start_idx, time_idx)],
-    EndTime = times[match(end_idx, time_idx)],
-    NumberOfElectrodes = length(
-      unique(selected_channels)
-    ),
-    NumberOfHypotheses = s,
-    TrueDiscoveriesLowerBound = d,
-    TDP_LowerBound = d / s,
-    FDP_UpperBound = 1 - d / s,
+
+    StartTime = times_all[start_idx],
+
+    EndTime = times_all[end_idx],
+
+    NumberOfElectrodes =
+      length(unique(selected_channels)),
+
+    NumberOfHypotheses = out$size,
+
+    TrueDiscoveriesLowerBound = out$d,
+
+    TDP_LowerBound = out$TDP,
+
+    FDP_UpperBound = 1 - out$TDP,
+
     ConfidenceLevel = 1 - alpha
   )
 }
 
 
 # ----------------------------------------------------------
-# Example 1. Entire reference family
+# Example 1. Entire calibration family
 # ----------------------------------------------------------
 
 region_all <- region_inference(
+
   selected_channels = channels,
+
   start_idx = 52L,
+
   end_idx = 168L
 )
 
@@ -2176,8 +1758,11 @@ print(region_all)
 # ----------------------------------------------------------
 
 region_temporal <- region_inference(
+
   selected_channels = channels,
+
   start_idx = 90L,
+
   end_idx = 130L
 )
 
@@ -2186,69 +1771,62 @@ print(region_temporal)
 
 # ----------------------------------------------------------
 # Example 3. Selected electrode-time region
-#
-# Replace electrode names with the actual channels.
 # ----------------------------------------------------------
 
-selected_channels <- intersect(c("Cz", "CPz", "Pz"), channels)
+selected_channels <- intersect(
+
+  c("Cz", "CPz", "Pz"),
+
+  channels
+)
 
 region_spatiotemporal <- NULL
 
 if (length(selected_channels) > 0L) {
 
-  region_spatiotemporal <- region_inference(selected_channels = selected_channels,
-                                            start_idx = 90L,
-                                            end_idx = 130L)
+  region_spatiotemporal <- region_inference(
+
+    selected_channels = selected_channels,
+
+    start_idx = 90L,
+
+    end_idx = 130L
+  )
 
   print(region_spatiotemporal)
 }
 
 
 # ----------------------------------------------------------
-# Example 4. Data-driven selection based on observed p-values
+# Example 4. Data-driven selection
 # ----------------------------------------------------------
 
-ix_uncorrected <- which(P_Obs < 0.05)
+ix_uncorrected <- which(
+  P_Obs_cal < 0.05
+)
 
-if (length(ix_uncorrected) > 0L) {
+uncorrected_result <- strict_tdp(
+  ix_uncorrected
+)
 
-  tdp_uncorrected <- get_tdp(ix_uncorrected)
-
-  cat("Number of unadjusted p < 0.05 hypotheses:",
-      length(ix_uncorrected),
-      "\n")
-
-  cat("Simultaneous TDP lower bound:", tdp_uncorrected, "\n")
-
-  cat("Simultaneous FDP upper bound:", 1 - tdp_uncorrected, "\n")
-}
+print(uncorrected_result)
 
 
 ## ==========================================================
-## Step 11. Save visualization and regional inference data
+## 15. Save visualization and regional inference results
 ## ==========================================================
 
 Visualization <- list(
 
-  observed_dat = plot_dat,
+  full_map = plot_full,
 
   regional_tdp = tdp_dat,
 
   temporal_tdp = temporal_tdp,
 
-  interval_tdp = topo_dat,
-
   selection_size = size_dat,
 
   critical_vector = critical_dat,
-
-  windows = windows,
-
-  half_width = half_width,
-
-  time_idx = time_idx,
-
-  alpha = alpha,
 
   region_all = region_all,
 
@@ -2257,72 +1835,156 @@ Visualization <- list(
   region_spatiotemporal =
     region_spatiotemporal,
 
-  tdp_method =
-    "Strict-comparison critical-vector lower bound"
+  uncorrected_result =
+    uncorrected_result,
+
+  half_width = half_width,
+
+  time_idx = time_idx,
+
+  alpha = alpha
 )
 
-saveRDS(Visualization,
-        file.path(figure_dir, "pARI_visualization_data.rds"))
+saveRDS(
 
-write.csv(tdp_dat,
-          file.path(figure_dir, "regional_TDP.csv"),
-          row.names = FALSE)
+  Visualization,
 
-write.csv(temporal_tdp,
-          file.path(figure_dir, "temporal_TDP.csv"),
-          row.names = FALSE)
-
-write.csv(topo_dat,
-          file.path(figure_dir, "interval_TDP.csv"),
-          row.names = FALSE)
-
-write.csv(size_dat,
-          file.path(figure_dir, "selection_size_TDP.csv"),
-          row.names = FALSE)
-
-write.csv(region_all,
-          file.path(figure_dir, "whole_family_inference.csv"),
-          row.names = FALSE)
+  file.path(
+    figure_dir,
+    "pARI_visualization_data.rds"
+  )
+)
 
 write.csv(
+
+  plot_full,
+
+  file.path(
+    figure_dir,
+    "full_observed_map.csv"
+  ),
+
+  row.names = FALSE
+)
+
+write.csv(
+
+  tdp_dat,
+
+  file.path(
+    figure_dir,
+    "regional_TDP.csv"
+  ),
+
+  row.names = FALSE
+)
+
+write.csv(
+
+  temporal_tdp,
+
+  file.path(
+    figure_dir,
+    "temporal_TDP.csv"
+  ),
+
+  row.names = FALSE
+)
+
+write.csv(
+
+  size_dat,
+
+  file.path(
+    figure_dir,
+    "selection_size_TDP.csv"
+  ),
+
+  row.names = FALSE
+)
+
+write.csv(
+
+  region_all,
+
+  file.path(
+    figure_dir,
+    "whole_family_inference.csv"
+  ),
+
+  row.names = FALSE
+)
+
+write.csv(
+
   region_temporal,
-  file.path(figure_dir, "temporal_region_inference.csv"),
+
+  file.path(
+    figure_dir,
+    "temporal_region_inference.csv"
+  ),
+
   row.names = FALSE
 )
 
 if (!is.null(region_spatiotemporal)) {
+
   write.csv(
+
     region_spatiotemporal,
-    file.path(figure_dir, "spatiotemporal_region_inference.csv"),
+
+    file.path(
+      figure_dir,
+      "spatiotemporal_region_inference.csv"
+    ),
+
     row.names = FALSE
   )
 }
 
-cat("\n============================================\n")
-cat("Fully crossed subject-item pARI completed.\n")
-cat("============================================\n")
 
-cat("Reference family: indices",
-    min(time_idx),
-    "to",
-    max(time_idx),
-    "\n")
+## ==========================================================
+## 16. Final summary
+## ==========================================================
 
-cat("Number of electrodes:", nChan, "\n")
-cat("Number of time points:", nTime, "\n")
-cat("Number of hypotheses:", m, "\n")
-cat("Number of permutations:", Results$n_perm, "\n")
-cat("Calibrated lambda:", Results$lambda, "\n")
+cat("\n========================================\n")
+cat("Fully crossed subject-item pARI completed\n")
+cat("========================================\n")
 
-cat("Whole-family strict TDP lower bound:",
-    Results$strict_result$TDP,
-    "\n")
+cat("Electrodes:", nChan, "\n")
 
-cat("Singleton discoveries:",
-    sum(Results$singleton_discovery),
-    "\n")
+cat("Full time points:", nTime_full, "\n")
+
+cat("Full hypotheses:", m_full, "\n")
+
+cat("Calibration time points:", nTime_cal, "\n")
+
+cat("Calibration hypotheses:", m_cal, "\n")
+
+cat("Permutations:", n_perm, "\n")
+
+cat("Calibrated lambda:", lambda, "\n")
+
+cat(
+  "True discoveries lower bound:",
+  strict_result$d,
+  "\n"
+)
+
+cat(
+  "TDP lower bound:",
+  strict_result$TDP,
+  "\n"
+)
+
+cat(
+  "Singleton discoveries:",
+  sum(singleton_discovery),
+  "\n"
+)
 
 cat("Results saved to:", result_file, "\n")
+
 cat("Figures saved to:", figure_dir, "\n")
 ```
 
